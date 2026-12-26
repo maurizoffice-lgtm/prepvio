@@ -22,7 +22,7 @@ export const onRequestGet = handle(async ({ request, env }) => {
   const exam = new URL(request.url).searchParams.get('exam');
   if (exam !== 'toefl' && exam !== 'ielts') throw new HttpError(400, 'bad_exam');
   const { user } = await requireAuth(env, request);
-  await limit(env.DB, `mocks:${user.id}`, 60, 3_600_000);
+  await limit(env.DB, `mocks:${user.id}`, 300, 3_600_000);
   const ent = (await loadEntitlements(env.DB, user.id, now()))[exam];
   if (!ent.open.length) return json({ ok: true, ids: [], items: {} });
   return json({ ok: true, ...mockItems(CONTENT[exam], ent.open) });

@@ -11,5 +11,8 @@ export const onRequest = async (ctx: Ctx): Promise<Response> => {
     console.error('migration failed', e);
     return fail(503, 'db_error');
   }
-  return ctx.next();
+  const res = await ctx.next();
+  // No such endpoint (or wrong method): the static 404 page answers; the API speaks JSON instead.
+  if (res.status === 404 && (res.headers.get('content-type') || '').includes('text/html')) return fail(404, 'not_found');
+  return res;
 };

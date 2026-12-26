@@ -1,7 +1,7 @@
 /* Landing page */
 .lp-wrap{max-width:1180px;margin:0 auto;padding-left:max(20px,env(safe-area-inset-left,0px));padding-right:max(20px,env(safe-area-inset-right,0px))}
 #landing{background:var(--bg)}
-.lp-nav{position:sticky;top:0;z-index:10;background:color-mix(in srgb,var(--night) 70%,transparent);backdrop-filter:saturate(1.5) blur(14px);-webkit-backdrop-filter:saturate(1.5) blur(14px);border-bottom:1px solid rgba(255,255,255,.08);color:#fff}
+.lp-nav{position:sticky;top:0;z-index:10;background:var(--night);backdrop-filter:saturate(1.5) blur(14px);-webkit-backdrop-filter:saturate(1.5) blur(14px);border-bottom:1px solid rgba(255,255,255,.08);color:#fff}
 .lp-nav-in{display:flex;align-items:center;gap:24px;min-height:68px}
 .lp-nav .logo-mk i{background:#a99dff}.lp-nav .logo-mk i:nth-child(6){background:var(--hot)}
 .lp-links{display:flex;gap:26px;margin-left:auto;font-size:14.5px;font-weight:500}
@@ -76,7 +76,7 @@
 .lp-faq{display:grid;grid-template-columns:1fr 1.4fr;gap:48px;align-items:start}
 .faq-list{display:flex;flex-direction:column;gap:10px}
 .faq-list details{background:var(--surface);padding:18px 22px}
-.faq-list summary{font-family:var(--f-display);font-size:17px;font-weight:600}
+.faq-list summary{padding-right:26px;font-family:var(--f-display);font-size:17px;font-weight:600}
 .faq-list p{color:var(--muted);margin:10px 0 0}
 
 .lp-final{position:relative;isolation:isolate;overflow:hidden;background:var(--night);color:#fff;text-align:center;padding:clamp(72px,10vw,130px) 0}
@@ -177,4 +177,7 @@ body:not(.in-app) .site-foot .logo-mk i{background:#a99dff}body:not(.in-app) .si
 @media (max-width:900px){.lp-steps,.brief-grid{grid-template-columns:1fr}}
 /* the nav call to action stays on one line on phones */
 .lp-nav-act .lp-btn{white-space:nowrap}
-@media (max-width:420px){.lp-nav-act{gap:6px}.lp-nav-act .lp-btn{padding:8px 11px;font-size:13px}}
+/* short label where the full one does not fit next to logo and account button */
+.lbl-s{display:none}
+@media (max-width:440px){.lp-nav-in{gap:10px;justify-content:space-between}.lp-nav-act{gap:6px}.lp-nav-act .lp-btn{padding:8px 11px;font-size:13px}.lbl-l{display:none}.lbl-s{display:inline}}
+@media (max-width:350px){.lp-nav .logo-tx{font-size:19px}.lp-nav .lp-wrap,.lp-nav.lp-wrap{padding-left:14px;padding-right:14px}.lp-nav-act .lp-btn{padding:8px 9px}}

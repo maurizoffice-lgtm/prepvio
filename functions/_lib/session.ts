@@ -3,11 +3,12 @@
 import { type AppEnv, DAY, HttpError, now } from './app';
 import { randomToken, sha256 } from './crypto';
 import { migrate } from './db';
+import { purgeLimits } from './limits';
 
 export const COOKIE = '__Host-pv_sess';
 export const SESSION_IDLE = 60 * DAY;
 export const MAX_DEVICES = 2;
-const TOUCH_EVERY = DAY;
+const TOUCH_EVERY = DAY / 24; // recent enough to tell which of two devices is really in use
 
 export interface User {
   id: string;
@@ -40,7 +41,10 @@ export async function createSession(env: AppEnv, userId: string, req: Request): 
   const token = randomToken();
   const t = now();
   const ua = (req.headers.get('user-agent') || '').slice(0, 200);
+  // Signing in again in a browser that still has a session replaces it instead of taking a second slot.
+  const old = readCookie(req, COOKIE);
   await env.DB.batch([
+    env.DB.prepare('DELETE FROM sessions WHERE user_id = ? AND id_hash = ?').bind(userId, old ? await sha256(old.slice(0, 100)) : ''),
     env.DB.prepare(
       'INSERT INTO sessions (id_hash, user_id, created_at, last_seen, expires_at, user_agent) VALUES (?, ?, ?, ?, ?, ?)',
     ).bind(await sha256(token), userId, t, t, t + SESSION_IDLE, ua),
@@ -50,6 +54,7 @@ export async function createSession(env: AppEnv, userId: string, req: Request): 
     ).bind(userId, MAX_DEVICES),
     env.DB.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').bind(t, userId),
     env.DB.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(t),
+    purgeLimits(env.DB),
   ]);
   return sessionCookie(token);
 }
@@ -57,11 +62,11 @@ export async function createSession(env: AppEnv, userId: string, req: Request): 
 export interface Auth {
   user: User;
   idHash: string;
-  /** Set-Cookie to send back when the session was renewed. */
-  renew?: string;
+  /** Set-Cookie that renews the session in the browser. */
+  renew: string;
 }
 
-/** Returns the signed-in user, or null. Renews the session at most once a day. */
+/** Returns the signed-in user, or null. Renews the session at most once an hour. */
 export async function getAuth(env: AppEnv, req: Request): Promise<Auth | null> {
   const token = readCookie(req, COOKIE);
   if (!token || token.length > 100) return null;
@@ -75,14 +80,12 @@ export async function getAuth(env: AppEnv, req: Request): Promise<Auth | null> {
   const t = now();
   if (!row || row.expires_at < t) return null;
   const { last_seen, expires_at: _e, ...user } = row;
-  let renew: string | undefined;
   if (t - last_seen > TOUCH_EVERY) {
     await env.DB.prepare('UPDATE sessions SET last_seen = ?, expires_at = ? WHERE id_hash = ?')
       .bind(t, t + SESSION_IDLE, idHash)
       .run();
-    renew = sessionCookie(token);
   }
-  return { user, idHash, renew };
+  return { user, idHash, renew: sessionCookie(token) };
 }
 
 export async function requireAuth(env: AppEnv, req: Request): Promise<Auth> {

@@ -47,7 +47,8 @@ function prac(p?: Practice) {
 
 function csv(users: UserRow[]) {
   const head = ['E-Mail', 'Name', 'Bestätigt', 'Google', 'Angemeldet', 'Letzter Login', 'Zuletzt aktiv', 'Newsletter', 'Käufe/Gutscheine', 'TOEFL Aufgaben', 'TOEFL Tests', 'IELTS Aufgaben', 'IELTS Tests', 'KI-Bewertungen', 'Mails'];
-  const q = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  // A leading = + - @ would run as a formula in Excel (names come from the customers).
+  const q = (v: unknown) => `"${String(v ?? '').replace(/^[=+\-@\t\r]/, "'$&").replace(/"/g, '""')}"`;
   const rows = users.map((u) => [u.email, u.name, u.verified ? 'ja' : 'nein', u.google ? 'ja' : 'nein', day(u.createdAt), day(u.lastLogin), day(u.lastSeen), u.news ? 'ja' : 'nein', buys(u),
     u.practice.toefl?.tasks ?? 0, u.practice.toefl?.mocks ?? 0, u.practice.ielts?.tasks ?? 0, u.practice.ielts?.mocks ?? 0, u.aiCalls, u.mails].map(q).join(';'));
   const blob = new Blob(['﻿' + [head.map(q).join(';'), ...rows].join('\n')], { type: 'text/csv;charset=utf-8' });

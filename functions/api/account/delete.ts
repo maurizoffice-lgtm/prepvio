@@ -13,9 +13,13 @@ export const onRequestPost = handle(async ({ request, env }) => {
     const pw = typeof body.password === 'string' ? body.password.slice(0, 200) : '';
     if (!(await verifyPassword(pw, user.password_hash))) throw new HttpError(401, 'bad_credentials');
   }
-  await env.DB.batch(
-    ['progress', 'sessions', 'email_tokens', 'purchases', 'ai_calls', 'mail_log'].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_id = ?`).bind(user.id))
-      .concat(env.DB.prepare('DELETE FROM users WHERE id = ?').bind(user.id)),
-  );
+  await env.DB.batch([
+    // a redeemed voucher stays used up; only the number of uses is kept
+    env.DB.prepare(`INSERT INTO voucher_deleted (ref, n)
+      SELECT substr(ref, 1, instr(ref, ':') - 1), COUNT(*) FROM purchases WHERE user_id = ? AND source = 'voucher' GROUP BY 1
+      ON CONFLICT(ref) DO UPDATE SET n = n + excluded.n`).bind(user.id),
+    ...['progress', 'sessions', 'email_tokens', 'purchases', 'ai_calls', 'mail_log'].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_id = ?`).bind(user.id)),
+    env.DB.prepare('DELETE FROM users WHERE id = ?').bind(user.id),
+  ]);
   return json({ ok: true }, 200, { 'set-cookie': clearSessionCookie() });
 });

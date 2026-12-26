@@ -90,6 +90,12 @@ export const MIGRATIONS: string[][] = [
     `CREATE INDEX IF NOT EXISTS mail_log_user ON mail_log(user_id, created_at)`,
     `ALTER TABLE purchases ADD COLUMN code TEXT`,
   ],
+  // 8: the password chosen at sign-up travels with its confirmation link (see auth/verify.ts), and
+  //    vouchers stay used up when the account that redeemed them is deleted (only a count, no person)
+  [
+    `ALTER TABLE email_tokens ADD COLUMN password_hash TEXT`,
+    `CREATE TABLE IF NOT EXISTS voucher_deleted (ref TEXT PRIMARY KEY, n INTEGER NOT NULL)`,
+  ],
 ];
 
 let ready: Promise<void> | null = null;

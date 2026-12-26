@@ -19,6 +19,8 @@ export const onRequestPost = handle(async ({ request, env }) => {
   await env.DB.batch([
     env.DB.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(await hashPassword(password), user.id),
     env.DB.prepare('DELETE FROM sessions WHERE user_id = ? AND id_hash != ?').bind(user.id, idHash),
+    // reset links that are still in a mailbox must not undo this change
+    env.DB.prepare("DELETE FROM email_tokens WHERE user_id = ? AND kind = 'reset'").bind(user.id),
   ]);
   return json({ ok: true });
 });

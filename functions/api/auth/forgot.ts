@@ -9,7 +9,8 @@ export const onRequestPost = handle(async ({ request, env, waitUntil }) => {
   const email = normEmail((await readJson(request)).email);
   if (!email) throw new HttpError(400, 'bad_email');
   await limit(env.DB, `forgot:ip:${clientIp(request)}`, 20, 3_600_000);
-  await limit(env.DB, `forgot:mail:${email}`, 3, 3_600_000);
+  await limit(env.DB, `forgot:mail:${email}:${clientIp(request)}`, 3, 3_600_000);
+  await limit(env.DB, `forgot:mail:${email}`, 10, 3_600_000);
   const user = await findByEmail(env, email);
   if (user) {
     const token = await issueToken(env, user.id, 'reset');

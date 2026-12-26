@@ -1,5 +1,6 @@
 // Fixed-window rate limits stored in D1.
-import { HttpError, now } from './app';
+import { DAY, HttpError, now } from './app';
+import { sha256 } from './crypto';
 
 /** Counts one hit for `key`; throws 429 once more than `max` hits fall into the window. */
 export async function limit(db: D1Database, key: string, max: number, windowMs: number): Promise<void> {
@@ -12,7 +13,10 @@ export async function limit(db: D1Database, key: string, max: number, windowMs: 
          window_start = CASE WHEN window_start <= ?2 - ?3 THEN ?2 ELSE window_start END
        RETURNING count`,
     )
-    .bind(key, t, windowMs)
+    .bind(await sha256(key), t, windowMs) // hashed: keys can hold IP and mail addresses
     .first<{ count: number }>();
   if ((row?.count ?? 0) > max) throw new HttpError(429, 'rate_limited');
 }
+
+/** Drops counters whose window is long over (no window is longer than a day). */
+export const purgeLimits = (db: D1Database) => db.prepare('DELETE FROM rate_limits WHERE window_start < ?').bind(now() - 2 * DAY);

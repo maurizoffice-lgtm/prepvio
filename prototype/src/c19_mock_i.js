@@ -6,7 +6,7 @@ __addMock('cw', [
  {id:"mcw26", title:"The Origins of Jazz",
   text:"Jazz emerged in New Orleans in the early twentieth century, in a port city where many musical traditions met. Musicians combined the rhythms of African American church music and blues with the instruments and harmonies of European marching bands. One of its most distinctive features was improvisation, which allowed players to invent new melodies during a performance. Early recordings spread the music far beyond the city, and within a few decades jazz was being played in clubs around the world. Critics at first dismissed it as noise, but it later came to be regarded as a serious art form."},
  {id:"mcw27", title:"Gut Bacteria",
-  text:"The human digestive system is home to trillions of bacteria belonging to hundreds of different species. Far from being mere passengers, many of these microbes help to break down fibres that our own enzymes cannot digest. In the process, they produce substances that nourish the cells lining the intestine. The composition of this community differs considerably from one person to another and is shaped by diet, medication and even the way a baby was born. Researchers are now investigating whether disturbances in these microbial populations contribute to certain chronic diseases."}
+  text:"The human digestive system is home to trillions of bacteria belonging to hundreds of different species. Far from being mere passengers, many of these microbes help to break down fibers that our own enzymes cannot digest. In the process, they produce substances that nourish the cells lining the intestine. The composition of this community differs considerably from one person to another and is shaped by diet, medication and even the way a baby was born. Researchers are now investigating whether disturbances in these microbial populations contribute to certain chronic diseases."}
 ]);
 __addMock('daily', [
  {id:"mdl33", kind:"Notice", title:"Exam Period: 24-Hour Study Spaces",
@@ -16,10 +16,10 @@ __addMock('daily', [
    {q:"What can students do to get food late at night?", o:["Order from the café","Use the vending machines","Ask security staff","Nothing, as no food is available"], a:1, ex:"Das Café schließt um 22 Uhr, die Automaten werden täglich aufgefüllt."},
    {q:"What might happen to belongings left at a desk for two hours?", o:["They will be thrown away","They will be taken to the security desk","They will stay at the desk","They will be sent to the student's address"], a:1, ex:"Nach über einer Stunde können Plätze geräumt und Sachen zur Security gebracht werden."}
   ]},
- {id:"mdl34", kind:"Email", title:"Subject: Cancelled field trip and refund",
-  text:"Dear students,\nUnfortunately, the geology field trip to the coast planned for April 5 and 6 has had to be cancelled, as the hostel we had booked closed unexpectedly. All participants will be refunded the full fee of $85. If you paid by card, the money will be returned to your card within ten working days. If you paid in cash, please collect your refund from the department office with your receipt; refunds not collected by May 31 will be transferred to the student hardship fund. We are trying to arrange a one-day trip instead in late April and will let you know as soon as possible.\nDr. Ana Ruiz",
+ {id:"mdl34", kind:"Email", title:"Subject: Canceled field trip and refund",
+  text:"Dear students,\nUnfortunately, the geology field trip to the coast planned for April 5 and 6 has had to be canceled, as the hostel we had booked closed unexpectedly. All participants will be refunded the full fee of $85. If you paid by card, the money will be returned to your card within ten working days. If you paid in cash, please collect your refund from the department office with your receipt; refunds not collected by May 31 will be transferred to the student hardship fund. We are trying to arrange a one-day trip instead in late April and will let you know as soon as possible.\nDr. Ana Ruiz",
   qs:[
-   {q:"Why was the field trip cancelled?", o:["Too few students registered","The accommodation was no longer available","The weather forecast was bad","The professor was ill"], a:1, ex:"Das gebuchte Hostel hat unerwartet geschlossen."},
+   {q:"Why was the field trip canceled?", o:["Too few students registered","The accommodation was no longer available","The weather forecast was bad","The professor was ill"], a:1, ex:"Das gebuchte Hostel hat unerwartet geschlossen."},
    {q:"What must a student who paid in cash do?", o:["Wait ten working days","Bring the receipt to the department office","Email Dr. Ruiz","Nothing; the refund is automatic"], a:1, ex:"Mit Quittung im Sekretariat abholen."},
    {q:"What can be inferred about a cash refund that is not collected by May 31?", o:["The student will receive it by post","It will be added to next year's fee","The student will not get the money back","It will be paid to the student's card"], a:2, ex:"Nicht abgeholte Rückzahlungen gehen an den Härtefonds."}
   ]},
@@ -30,10 +30,10 @@ __addMock('daily', [
    {q:"How much would a student pay for one evening and two glazed, fired cups?", o:["$15","$20","$25","$30"], a:2, ex:"15 $ für den Abend plus 2 × 5 $ für Glasur und Brand."}
   ]},
  {id:"mdl36", kind:"Schedule", title:"University Observatory: Public Nights",
-  text:"Public viewing nights: every Friday from October to March, 8 p.m. to 10 p.m. (weather permitting). Admission is free, but children under 12 must be accompanied by an adult. Telescope tours for groups (minimum 8 people): Tuesdays at 7 p.m., by booking only, $3 per person. Planetarium show: Saturdays at 4 p.m. and 6 p.m., $5, held indoors and therefore not affected by weather. If the sky is cloudy on a Friday, the viewing night is cancelled; a notice is posted on the observatory website by 5 p.m.",
+  text:"Public viewing nights: every Friday from October to March, 8 p.m. to 10 p.m. (weather permitting). Admission is free, but children under 12 must be accompanied by an adult. Telescope tours for groups (minimum 8 people): Tuesdays at 7 p.m., by booking only, $3 per person. Planetarium show: Saturdays at 4 p.m. and 6 p.m., $5, held indoors and therefore not affected by weather. If the sky is cloudy on a Friday, the viewing night is canceled; a notice is posted on the observatory website by 5 p.m.",
   qs:[
-   {q:"A family wants an astronomy event that cannot be cancelled because of the weather. Which option is best?", o:["A Friday viewing night","A Tuesday telescope tour","A Saturday planetarium show","Any event in March"], a:2, ex:"Die Planetariumsshow findet drinnen statt und ist wetterunabhängig."},
-   {q:"How can visitors find out whether a Friday night is cancelled?", o:["By calling the observatory after 8 p.m.","By checking the website after 5 p.m.","By booking a place in advance","By asking at the planetarium"], a:1, ex:"Bis 17 Uhr steht ein Hinweis auf der Website."}
+   {q:"A family wants an astronomy event that cannot be canceled because of the weather. Which option is best?", o:["A Friday viewing night","A Tuesday telescope tour","A Saturday planetarium show","Any event in March"], a:2, ex:"Die Planetariumsshow findet drinnen statt und ist wetterunabhängig."},
+   {q:"How can visitors find out whether a Friday night is canceled?", o:["By calling the observatory after 8 p.m.","By checking the website after 5 p.m.","By booking a place in advance","By asking at the planetarium"], a:1, ex:"Bis 17 Uhr steht ein Hinweis auf der Website."}
   ]}
 ]);
 __addMock('acad', [
@@ -124,7 +124,7 @@ __addMock('bas', [
  {id:"mbs85", skill:"verbpattern", ctx:"Why didn't Nina come to the picnic?", pre:"She", ans:["forgot","to check","her","messages"], post:".", extra:"checking"},
  {id:"mbs86", skill:"comparison", ctx:"How does the new phone compare to your old one?", pre:"", ans:["The battery","lasts","twice as long","as before"], post:".", extra:"than"},
  {id:"mbs87", skill:"inversion", ctx:"Was the view from the tower impressive?", pre:"", ans:["Never","had we","seen","such a view"], post:".", extra:"we had"},
- {id:"mbs88", skill:"wordorder", ctx:"Where did you find the keys?", pre:"", ans:["They were","lying","under the sofa","all along"], post:".", extra:"laying"},
+ {id:"mbs88", skill:"wordorder", ctx:"Where did you find the keys?", pre:"", ans:["They were","lying","under the sofa","all along"], alt:[["They were","lying","all along","under the sofa"]], post:".", extra:"laying"},
  {id:"mbs89", skill:"indirect", ctx:"What time does the flight land?", pre:"Can you check", ans:["what time","the flight","from Rome","lands"], post:"?", extra:"does"},
  {id:"mbs90", skill:"passive", ctx:"Has anyone fed the cat today?", pre:"Yes, the cat", ans:["was","fed","early","this morning"], post:".", extra:"feeding"}
 ]);

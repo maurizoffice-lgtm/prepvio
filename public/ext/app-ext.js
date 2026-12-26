@@ -18,7 +18,7 @@
   function setTab(id){
     TAB = id; try { sessionStorage.setItem('prepvio.tab', id); } catch(e){}
     if (VIEW==='run') return;
-    renderHome(); window.scrollTo({top:0});
+    stopAudio(); renderHome(); window.scrollTo({top:0});
   }
 
   /* ---------- navigation ---------- */
@@ -86,7 +86,9 @@
     const label = [t? t+' Fragen':null, sn? sn+' bewertet':null].filter(Boolean).join(' · ');
     return {acc, q:tot, qLabel:label, done:d, total:n};
   }
-  function lastExam(){ const hist = store.get('history', []); return hist.length ? hist[hist.length-1] : null; }
+  /* only a complete mock test (all four parts) says something about the overall band */
+  const isFull = x => !!x && x.overall!=null && SECS.every(k=>(x.b||{})[k]!=null);
+  function lastExam(){ return store.get('history', []).filter(isFull).pop() || null; }
   function greeting(){ const hr=new Date().getHours(); return hr<5?'Gute Nacht':hr<11?'Guten Morgen':hr<18?'Hallo':'Guten Abend'; }
   function testDate(){ const s = store.get('testDate', null); if (!s) return null; const d = new Date(s); return isNaN(d) ? null : d; }
   function ring(p, label, sub){
@@ -122,13 +124,19 @@
   }
   async function startTargeted(btn){
     if (!weakOpen()){ paywall('Das Schwächen-Training gibt es ab dem Plus-Pass.'); return; }
-    if (SAMPLE && !AI_OFF){
+    let note = null;
+    if (SAMPLE && !AI_OFF && weaknesses().length){
+      const tok = TOKEN;
       btn.disabled = true; const old = btn.textContent; btn.textContent = 'Erzeuge passende Aufgaben …';
-      try { startRun(await targetedSession()); return; } catch(e){ btn.disabled=false; btn.textContent=old; }
+      try { const run = await targetedSession(); if (tok===TOKEN) startRun(run); else toast('Neue Aufgaben für deine Schwächen sind fertig. Du findest sie im Training.'); return; }
+      catch(e){ btn.disabled=false; btn.textContent=old; note = window.__PREPVIO_AI_MSG || 'Die KI ist gerade nicht erreichbar.'; window.__PREPVIO_AI_MSG = null; if (tok!==TOKEN) return; }
     }
     const run = offlineTargeted();
-    if (run) startRun(run); else toast('Noch zu wenige Antworten. Übe erst ein paar Aufgaben im Training.');
+    if (run){ startRun(run); if (note) toast(note+' Du bekommst passende Aufgaben aus dem Trainer.'); }
+    else toast('Noch zu wenige Antworten. Übe erst ein paar Aufgaben im Training.');
   }
+  startWeakness = startTargeted;
+  weakGate = function(){ if (weakOpen()) return true; paywall('Das Schwächen-Training gibt es ab dem Plus-Pass.'); return false; };
 
   /* ---------- plan: free sample tasks, paid mock tests and packs ----------
      Free: every training task we have, a few less in Listening and Writing. Mock tests are paid.
@@ -154,7 +162,9 @@
     const p = PLANS.find(x=>i < x.mocks);
     return p ? {name:p.name, pill:'ab '+p.name.replace('-Pass',''), where:'ab dem '+p.name}
              : {name:ADDON.name, pill:'Paket', where:'im '+ADDON.name}; };
-  const nTasks = () => TYPE_ORDER.reduce((a,t)=>a+trainPool(t).length,0);
+  /* tasks that come with Prepvio, without the ones the AI wrote for this person */
+  const own = list => list.filter(x=>!x.gen);
+  const nTasks = () => TYPE_ORDER.reduce((a,t)=>a+own(trainPool(t)).length,0);
   const ACC = () => window.prepvioAccount;
   function PASS(){ const a = ACC(); return (a && a.pass && a.pass('toefl')) || {active:false, mocks:0}; }
   /* any active pass: all training tasks, error book */
@@ -174,14 +184,21 @@
   function isFree(t,id){ return freeIds(t).has(id); }
   function freeTotals(){
     const r = {}; let free=0, all=0;
-    for (const sk of SECS){ let f=0,a=0; for (const t of TYPE_ORDER.filter(x=>TYPES[x].sec===sk)){ f+=freePool(t).length; a+=trainPool(t).length; } r[sk]={free:f, all:a}; free+=f; all+=a; }
+    for (const sk of SECS){ let f=0,a=0; for (const t of TYPE_ORDER.filter(x=>TYPES[x].sec===sk)){ f+=own(freePool(t)).length; a+=own(trainPool(t)).length; } r[sk]={free:f, all:a}; free+=f; all+=a; }
     r.free=free; r.all=all; return r;
   }
 
-  function closePaywall(){ const m=document.getElementById('paywall'); if (m) m.remove(); document.removeEventListener('keydown', escPaywall); }
-  function escPaywall(e){ if (e.key==='Escape') closePaywall(); }
+  let pwBack = null; // element that had the focus before the dialog opened
+  function closePaywall(){ const m=document.getElementById('paywall'); if (!m) return; m.remove(); document.removeEventListener('keydown', escPaywall); if (pwBack && pwBack.isConnected) pwBack.focus({preventScroll:true}); pwBack=null; }
+  function escPaywall(e){
+    if (e.key==='Escape') return closePaywall();
+    if (e.key!=='Tab') return;
+    const m = document.getElementById('paywall'); const f = m ? [...m.querySelectorAll('button:not(:disabled),a[href]')] : []; if (!f.length) return;
+    const i = f.indexOf(document.activeElement); e.preventDefault();
+    f[(i + (e.shiftKey ? -1 : 1) + f.length) % f.length].focus();
+  }
   function paywall(reason){
-    closePaywall();
+    closePaywall(); pwBack = document.activeElement;
     const plan = (name, price, desc, feats, featured, term) => h('article',{class:'plan'+(featured?' featured':'')},
       featured ? h('span',{class:'plan-flag'}, 'Beliebt') : null,
       h('h3',null,name), h('p',{class:'small muted'}, desc),
@@ -199,7 +216,7 @@
           plan('Plus-Pass', PRICES.plus, 'Doppelt so viele Probetests, Training nach deinen Schwächen.', ['6 Probetests mit persönlichem Briefing', 'Alles aus dem Basis-Pass', PLANS[1].aiTrain+' statt '+PLANS[0].aiTrain+' KI-Bewertungen für Übungsaufgaben', 'Schwächen-Training mit neuen KI-Aufgaben'], true),
           plan('Probetest-Paket', PRICES.addon, 'Auch ohne Pass, gilt 30 Tage ab Kauf.', ['4 Probetests, die du noch nicht hast', 'Briefing und KI-Bewertung in jedem dieser Tests', 'Mit Plus-Pass und Paket alle '+MAX_MOCKS+' Probetests'], false, '30 Tage ab Kauf, einmalig')),
         h('p',{class:'small muted', style:'margin-top:10px'}, 'Länger üben? Jeder Pass lässt sich für '+PRICES.extend+' um 30 Tage verlängern. Vom Basis- zum Plus-Pass zahlst du nur die Differenz.'),
-        h('p',{class:'small muted', style:'margin-top:14px'}, 'Du hast einen Gutscheincode? Melde dich an und löse ihn unter „Einstellungen“ ein.')));
+        h('p',{class:'small muted', style:'margin-top:14px'}, 'Du hast einen Gutscheincode? '+(ACC() && ACC().user && ACC().user() ? 'Löse ihn' : 'Melde dich an und löse ihn')+' unter „Einstellungen“ ein.')));
     document.body.append(m); document.addEventListener('keydown', escPaywall);
     const c = m.querySelector('.pw-close'); if (c) c.focus();
   }
@@ -230,9 +247,15 @@
     return origResumeRun(id);
   };
   const origBuildTrain = buildTrain;
-  buildTrain = function(type, ids){ return origBuildTrain(type, ids || freePool(type).map(x=>x.id)); };
+  /* tasks that are still open come first, then the ones done longest ago */
+  buildTrain = function(type, ids){
+    if (ids) return origBuildTrain(type, ids);
+    const done = store.get('done', {}); const at = x => { const d = done[type+':'+x.id]; return d ? (d.d||1) : 0; };
+    return origBuildTrain(type, freePool(type).map((x,i)=>[at(x), i, x.id]).sort((a,b)=>a[0]-b[0] || a[1]-b[1]).map(x=>x[2]));
+  };
 
 
+  /* repeat-score:start (tests/repeat.test.ts runs this block on its own) */
   /* ---------- fairer Listen-and-Repeat scoring ----------
      The browser's speech recognition writes contractions, numbers and compounds its own way
      ("there's" for "there is", "health care" for "healthcare", "OK" for "okay"). Those are not
@@ -241,13 +264,56 @@
   const IS_WORDS = new Set(['there','here','it','that','what','where','who','how','when','why','he','she','this','everyone','everything','someone','something','nobody','nothing','one','today','tomorrow','dinner','lunch','class','room','meeting']);
   const NT = {"can't":['can','not'],"cannot":['can','not'],"won't":['will','not'],"shan't":['shall','not'],"ain't":['is','not']};
   const SAME = {okay:'ok', alright:'all right', 'e-mail':'email', till:'until', 'til':'until', gonna:'going to', wanna:'want to', gotta:'got to', percent:'percent', cause:'because', 'cuz':'because'};
-  const HOMO = [['to','too','two'],['there','their'],['for','four'],['know','no'],['right','write'],['hear','here'],['weather','whether'],['by','buy','bye'],['its','it'],['your','you'],['would','had'],['is','has'],['a','an','the'],['in','on']];
+  const HOMO = [['to','too','two'],['there','their'],['for','four'],['know','no'],['right','write'],['hear','here'],['weather','whether'],['by','buy','bye'],['its','it'],['your','you'],['would',"~d"],['had',"~d"],['is',"~s"],['has',"~s"]];
+  /* small words that are easily confused: heard as each other they cost a little, never the full word */
+  const NEAR = [['a','an','the'],['in','on','at'],['would','had'],['is','has']];
+  const isNear = (a,b) => NEAR.some(g=>g.includes(a) && g.includes(b));
+  /* function words: sounding alike is not enough ("this" / "these", "in" / "on") */
+  const STRICT = new Set('a an the in on at it is as if of or and are was were has had have he she we you they them their this that these those than then to for from with will would can could do does did not no be been my your his her our its any all'.split(' '));
   const HOMO_MAP = {}; HOMO.forEach((g,i)=>g.forEach(w=>{ (HOMO_MAP[w] ||= new Set()).add(i); }));
   const FILLER = new Set(['uh','um','uhm','er','erm','ah','hmm','mm','mhm']);
   // Display tokens: the sentence as written (case and punctuation kept). Used by the engine's diff view.
   words = function(str){ return String(str||'').trim().split(/\s+/).filter(Boolean); };
+  /* Numbers, times and units: the recogniser writes digits, the sentence has words. Every way to say
+     a number is offered, the one that occurs in the sentence wins. */
+  const N20 = 'zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split(' ');
+  const N10 = ',,twenty,thirty,forty,fifty,sixty,seventy,eighty,ninety'.split(',');
+  const ORD = {one:'first',two:'second',three:'third',five:'fifth',eight:'eighth',nine:'ninth',twelve:'twelfth'};
+  function sayNum(n, and){
+    if (n<20) return N20[n]; if (n<100) return N10[Math.floor(n/10)]+(n%10 ? ' '+N20[n%10] : '');
+    if (n<1000) return N20[Math.floor(n/100)]+' hundred'+(n%100 ? (and?' and ':' ')+sayNum(n%100) : '');
+    if (n<1e6) return sayNum(Math.floor(n/1000), and)+' thousand'+(n%1000 ? ' '+sayNum(n%1000, and) : '');
+    return String(n).split('').map(d=>N20[+d]).join(' ');
+  }
+  function sayOrd(n){ const w = sayNum(n).split(' '); const l = w.pop(); w.push(ORD[l] || (/y$/.test(l) ? l.slice(0,-1)+'ieth' : l+'th')); return w.join(' '); }
+  function numVariants(n){
+    const v = [sayNum(n), sayNum(n,true)];
+    if (n>=100 && n<200) v.push(v[0].replace(/^one/,'a'), v[1].replace(/^one/,'a')); if (n>=1000 && n<2000 && n%1000<100) v.push(v[0].replace(/^one/,'a'));
+    if (n>=1100 && n<2100 && n%100) v.push(sayNum(Math.floor(n/100))+' '+(n%100<10 ? 'oh ' : '')+sayNum(n%100));
+    return v;
+  }
+  function timeVariants(hh, mm){
+    const h1 = sayNum(hh), next = sayNum(hh%12+1);
+    if (mm===0) return [h1+" o'clock", h1];
+    const v = [h1+' '+(mm<10 ? 'oh ' : '')+sayNum(mm)];
+    if (mm===30) v.push('half past '+h1); if (mm===15) v.push('quarter past '+h1); if (mm===45) v.push('quarter to '+next);
+    if (mm<30) v.push(sayNum(mm)+' past '+h1); if (mm>30) v.push(sayNum(60-mm)+' to '+next);
+    return v;
+  }
+  function spellNumbers(text, refText){
+    const flat = s => ' '+s.toLowerCase().replace(/[’‘`]/g,"'").replace(/-/g,' ').replace(/[^a-z' ]+/g,' ').replace(/\s+/g,' ').trim()+' ';
+    const ref = refText ? flat(refText) : '';
+    const best = list => ' '+(list.slice().sort((a,b)=>b.length-a.length).find(x=>ref.includes(flat(x))) || list[0])+' ';
+    const hasAm = /\b[ap]\.? ?m\b/i.test(refText||'');
+    return String(text||'').replace(/(\d),(?=\d{3}\b)/g,'$1')
+      .replace(/\b(\d{1,2})[:.](\d{2})\b(\s*[ap]\.?\s?m\b\.?)?/gi,(m,a,b,x)=>+a<25 && +b<60 ? best(timeVariants(+a,+b))+(hasAm && x ? x : '') : m)
+      .replace(/\b(\d+)(st|nd|rd|th)\b/gi,(m,n)=>best([sayOrd(+n)]))
+      .replace(/[$€£]\s?(\d+)/g,(m,n)=>best(numVariants(+n))+({'$':'dollars','€':'euros','£':'pounds'}[m[0]])+' ')
+      .replace(/(\d+)\s*%/g,'$1 percent').replace(/(\d)\s*(kg|kilos?)\b\.?/gi,'$1 kilograms').replace(/(\d)\s*km\b/gi,'$1 kilometers').replace(/(\d)\s*cm\b/gi,'$1 centimeters').replace(/(\d)\s*(min|mins)\b\.?/gi,'$1 minutes')
+      .replace(/\d+/g,m=>best(m.length<7 ? numVariants(+m) : [sayNum(+m)]));
+  }
   function subTokens(tok){
-    return tok.toLowerCase().replace(/([a-z])-(?=[a-z])/g,'$1').replace(/(\d+):(\d+)/g,(m,a,b)=>a+' '+(b==='00'?'':b)).replace(/\d+/g,m=>' '+numWord(m)+' ')
+    return tok.toLowerCase().replace(/([a-z])-(?=[a-z])/g,'$1')
       .replace(/[’‘`]/g,"'").replace(/[^a-z' ]+/g,' ').split(/\s+/).map(w=>w.replace(/^'+|'+$/g,'')).filter(Boolean);
   }
   function canon(tok){
@@ -258,9 +324,9 @@
     if ((m = tok.match(/^(.+)'re$/))) return [m[1], 'are'];
     if ((m = tok.match(/^(.+)'ve$/))) return [m[1], 'have'];
     if ((m = tok.match(/^(.+)'ll$/))) return [m[1], 'will'];
-    if ((m = tok.match(/^(.+)'d$/))) return [m[1], 'would'];
+    if ((m = tok.match(/^(.+)'d$/))) return [m[1], '~d'];
     if ((m = tok.match(/^(.+)'m$/))) return [m[1], 'am'];
-    if ((m = tok.match(/^(.+)'s$/))){ if (m[1]==='let') return ['let','us']; return IS_WORDS.has(m[1]) ? [m[1], 'is'] : [m[1]+'s']; }
+    if ((m = tok.match(/^(.+)'s$/))){ if (m[1]==='let') return ['let','us']; return IS_WORDS.has(m[1]) ? [m[1], '~s'] : [m[1]+'s']; }
     return [tok.replace(/'/g,'')];
   }
   // Rough phonetic key (Metaphone-like): words that sound alike get the same key.
@@ -289,10 +355,11 @@
     if (a===b) return 1;
     const ga = HOMO_MAP[a], gb = HOMO_MAP[b];
     if (ga && gb){ for (const g of ga) if (gb.has(g)) return 1; }
-    if (a.length<2 || b.length<2) return 0;
+    if (isNear(a,b)) return 0.75;
+    if (a.length<2 || b.length<2 || a[0]==='~' || b[0]==='~') return 0;
     const pa = ph(a), pb = ph(b);
     // sounds the same: the recogniser only chose another spelling
-    if (pa && pa===pb && Math.abs(a.length-b.length)<=2) return 1;
+    if (pa && pa===pb && Math.abs(a.length-b.length)<=2) return STRICT.has(a) || STRICT.has(b) ? 0 : 1;
     // plural or 3rd-person "s" heard or dropped
     if (a.length>3 && b.length>3 && (a===b+'s' || b===a+'s' || a===b+'es' || b===a+'es')) return 0.75;
     const L = Math.max(a.length,b.length);
@@ -312,12 +379,12 @@
   }
   repeatScore = function(ref, said){
     const refTok = words(ref);
-    const R = []; refTok.forEach((t,i)=>subTokens(t).forEach(st=>canon(st).forEach(c=>R.push({c, i}))));
+    const R = []; refTok.forEach((t,i)=>subTokens(spellNumbers(t)).forEach(st=>canon(st).forEach(c=>R.push({c, i}))));
     // join compounds the recogniser split apart ("health care" -> healthcare) by also offering the reverse split
     const refSet = new Set(R.map(x=>x.c));
     let H = [];
-    words(said).forEach(t=>subTokens(t).forEach(st=>canon(st).forEach(c=>{ if (!FILLER.has(c)) H.push(c); })));
-    if (!H.length) return {score:0, acc:0, hit:new Array(refTok.length).fill(false)};
+    words(spellNumbers(said, ref)).forEach(t=>subTokens(t).forEach(st=>canon(st).forEach(c=>{ if (!FILLER.has(c)) H.push(c); })));
+    if (!H.length) return {score:0, acc:0, hit:new Array(refTok.length).fill(false), extra:[]};
     H = splitCompounds(H, refSet);
     // merge two heard words if together they form one reference word
     const merged = []; for (let j=0;j<H.length;j++){ if (j+1<H.length && !refSet.has(H[j]) && refSet.has(H[j]+H[j+1])){ merged.push(H[j]+H[j+1]); j++; } else merged.push(H[j]); }
@@ -335,11 +402,16 @@
     const extra = Math.max(0, m - used);
     const acc = Math.max(0, Math.min(1, (matched - extra*0.25)/n));
     const perfect = got.every(x=>x>=1) && extra===0;
-    const score = perfect ? 5 : acc>=0.85 ? 4 : acc>=0.65 ? 3 : acc>=0.4 ? 2 : acc>0 ? 1 : 0;
-    // a reference word counts as hit when all of its canonical parts were heard
-    const hit = refTok.map((_,k)=>{ const parts = R.map((x,idx)=>x.i===k?idx:-1).filter(x=>x>=0); return parts.every(p=>got[p]>0); });
-    return {score, acc, hit};
+    /* a lost or added "not" turns the meaning around: that is no 4 any more */
+    const nots = list => list.filter(w=>w==='not' || w==='no' || w==='never').length;
+    const turned = nots(R.map(x=>x.c)) !== nots(H);
+    const score = turned && acc>=0.65 ? 3 : perfect ? 5 : acc>=0.85 ? 4 : acc>=0.65 ? 3 : acc>=0.4 ? 2 : acc>0 ? 1 : 0;
+    // a reference word counts as hit when all of its canonical parts were heard as they should be
+    const hit = refTok.map((_,k)=>{ const parts = R.map((x,idx)=>x.i===k?idx:-1).filter(x=>x>=0); return parts.every(p=>got[p]>=1); });
+    const more = H.filter((w,k)=>!usedH[k]).map(w=>w==='~s' ? 'is' : w==='~d' ? 'would' : w);
+    return {score, acc, hit, extra:more};
   };
+  /* repeat-score:end */
 
   // Tell the speech recogniser which sentence is expected, so it can prefer the matching alternative.
   const origPlay = play;
@@ -352,8 +424,8 @@
   };
 
   /* ---------- views ---------- */
-  function resumeBar(){
-    const rs = getRuns().slice(0,6); if (!rs.length) return null;
+  function resumeBar(mode, max){
+    const rs = getRuns().filter(x=>worthSaving(x) && (!mode || x.mode===mode)).slice(0, max||3); if (!rs.length) return null;
     return h('div',{class:'resume-list'}, rs.map(saved=>{
       const s0 = saved.secs[Math.min(saved.si, saved.secs.length-1)];
       return h('div',{class:'resume'},
@@ -363,26 +435,33 @@
     }));
   }
 
+  let EDIT_DATE = false;
+  /* next mock test: open in the pass and not done completely yet */
+  function nextMock(){ const hist = store.get('history', []); const open = MOCKS.filter((m,i)=>mockOpen(i)); return open.find(m=>!hist.some(x=>x.title===m.name && isFull(x))) || open[0] || MOCKS[0]; }
   function viewStart(){
     const out = [];
     const ex = lastExam();
     const td = testDate();
-    const band = ex && ex.overall!=null ? ex.overall.toFixed(1) : '–';
+    const band = ex && ex.overall!=null ? de1(ex.overall) : '–';
     // hero
     let countdown;
-    if (td){
-      const ms = td - Date.now(); const days = Math.max(0, Math.ceil(ms/864e5));
+    const iso = d => d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+    if (td && !EDIT_DATE){
+      const mid = d => new Date(d.getFullYear(), d.getMonth(), d.getDate(), 12);
+      const days = Math.round((mid(td)-mid(new Date()))/864e5);
       countdown = h('div',{class:'hero-count'},
         h('div',{class:'eyebrow'}, 'Testtermin'),
-        h('div',{class:'big'}, ms>0 ? days : '🎯', ms>0 ? h('small',null, days===1?' Tag':' Tage') : null),
-        h('div',{class:'small'}, td.toLocaleDateString('de-DE',{weekday:'short', day:'numeric', month:'long', year:'numeric'})+(td.getHours()? ' · '+td.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'}) : '')),
-        h('button',{class:'link-btn', onclick:()=>{ store.set('testDate', null); renderHome(); }}, 'Termin ändern'));
+        h('div',{class:'big'}, days>0 ? days : days===0 ? 'Heute' : 'Vorbei', days>0 ? h('small',null, days===1?' Tag':' Tage') : null),
+        h('div',{class:'small'}, td.toLocaleDateString('de-DE',{weekday:'short', day:'numeric', month:'long', year:'numeric'})),
+        h('button',{class:'link-btn', onclick:()=>{ EDIT_DATE=true; renderHome(); }}, 'Termin ändern'));
     } else {
-      const inp = h('input',{type:'date', class:'date-in', 'aria-label':'Datum deines Tests', min:new Date().toISOString().slice(0,10)});
+      const inp = h('input',{type:'date', class:'date-in', 'aria-label':'Datum deines Tests', min:iso(new Date()), value: td ? iso(td) : null});
+      const save = () => { if (!inp.value) return toast('Bitte ein Datum wählen.'); if (inp.value < iso(new Date())) return toast('Das Datum liegt in der Vergangenheit.'); store.set('testDate', inp.value+'T12:00'); EDIT_DATE=false; renderHome(); };
       countdown = h('div',{class:'hero-count'},
         h('div',{class:'eyebrow'}, 'Testtermin'),
         h('p',{class:'small'}, 'Trag dein Datum ein, dann zählt der Trainer für dich herunter.'),
-        h('div',{class:'row'}, inp, h('button',{class:'btn small', onclick:()=>{ if (!inp.value) return toast('Bitte ein Datum wählen.'); store.set('testDate', inp.value+'T09:00'); renderHome(); }}, 'Speichern')));
+        h('div',{class:'row'}, inp, h('button',{class:'btn small', onclick:save}, 'Speichern')),
+        td ? h('div',{class:'row'}, h('button',{class:'link-btn', onclick:()=>{ EDIT_DATE=false; renderHome(); }}, 'Abbrechen'), h('button',{class:'link-btn', onclick:()=>{ store.set('testDate', null); EDIT_DATE=false; renderHome(); }}, 'Termin löschen')) : null);
     }
     out.push(h('section',{class:'dash-hero'},
       h('div',{class:'aurora', 'aria-hidden':'true'}, h('b'),h('b'),h('b')),
@@ -392,14 +471,14 @@
         h('p',{class:'lead'}, ex ? `Dein letzter Probetest: ${ex.title}. Trainiere jetzt gezielt die Aufgabentypen, die dich am meisten kosten.` : unlocked() ? 'Ein kompletter Probetest zeigt dir in 85 Minuten, wo du stehst. Danach trainierst du gezielt deine Schwächen.' : `${freeTotals().free} Gratis-Aufgaben aus allen vier Teilen, jede mit Lösung und Erklärung auf Deutsch. Wenn du bereit bist, misst du dich in einem Probetest in voller Länge.`),
         h('div',{class:'row'},
           unlocked()
-            ? h('button',{class:'btn primary lg', onclick:()=>{ const m = MOCKS.find(m=>!store.get('history',[]).some(x=>x.title && (x.title===m.name || x.title.startsWith(m.name+' ·')))) || MOCKS[0]; startRun(buildMock(m)); }}, ex ? 'Nächsten Probetest starten' : 'Probetest starten')
+            ? h('button',{class:'btn primary lg', onclick:()=>startRun(buildMock(nextMock()))}, ex ? 'Nächsten Probetest starten' : 'Probetest starten')
             : h('button',{class:'btn primary lg', onclick:()=>setTab('training')}, 'Jetzt üben'),
           unlocked()
             ? h('button',{class:'btn glass lg', onclick:()=>setTab('training')}, 'Zum Training')
             : h('button',{class:'btn glass lg', onclick:()=>setTab('tests')}, 'Probetests ansehen'))),
 
       h('div',{class:'dash-hero-side'},
-        h('div',{class:'hero-band'}, h('div',{class:'eyebrow'}, 'Geschätztes Band'), h('div',{class:'big'}, band), h('div',{class:'small'}, ex && ex.overall!=null ? '≈ '+CONC[ex.overall]+' von 120' : 'nach deinem ersten Probetest')),
+        h('div',{class:'hero-band'}, h('div',{class:'eyebrow'}, 'Geschätztes Band'), h('div',{class:'big'}, band), h('div',{class:'small'}, ex && ex.overall!=null ? '≈ '+CONC[ex.overall]+' von 120'+(ex.prov?' · vorläufig':'') : 'nach deinem ersten Probetest')),
         countdown)));
 
     // resume
@@ -412,7 +491,7 @@
       const b = h('button',{class:'btn primary small', onclick:()=>startTargeted(b)}, 'Gezielt üben');
       recs.push(h('article',{class:'rec'}, h('div',{class:'rec-tag bad'}, 'Schwäche'), h('h3',null, SKILL_DE[weak[0].skill]||weak[0].skill), h('p',{class:'muted small'}, Math.round(weak[0].acc*100)+' % richtig bei den letzten Antworten. Der Trainer stellt dir passende Aufgaben zusammen.'), b));
     }
-    if (mist.length) recs.push(h('article',{class:'rec'}, h('div',{class:'rec-tag warn'}, 'Fehlerheft'), h('h3',null, mist.length+' Aufgaben zum Wiederholen'), h('p',{class:'muted small'}, 'Sie verschwinden, sobald du sie besser löst.'), h('button',{class:'btn small', onclick:()=>startRun(buildMistakeRun())}, 'Fehler wiederholen')));
+    if (mist.length) recs.push(h('article',{class:'rec'}, h('div',{class:'rec-tag warn'}, 'Fehlerheft'), h('h3',null, plural(mist.length,'Aufgabe','Aufgaben')+' zum Wiederholen'), h('p',{class:'muted small'}, 'Sie verschwinden, sobald du sie besser löst.'), h('button',{class:'btn small', onclick:()=>startRun(buildMistakeRun())}, 'Fehler wiederholen')));
     const done = store.get('done', {});
     const nextType = TYPE_ORDER.map(t=>({t, open: freePool(t).filter(x=>!done[t+':'+x.id]).length, n: freePool(t).length})).filter(x=>x.open>0).sort((a,b)=>(b.open/b.n)-(a.open/a.n))[0];
     if (nextType) recs.push(h('article',{class:'rec'}, h('div',{class:'rec-tag'}, SEC[TYPES[nextType.t].sec].name), h('h3',null, TYPES[nextType.t].name), h('p',{class:'muted small'}, nextType.open+' von '+nextType.n+' Aufgaben noch offen.'), h('button',{class:'btn small', onclick:()=>startRun(buildTrain(nextType.t))}, 'Jetzt üben')));
@@ -439,7 +518,7 @@
       ['listening','47 Fragen · ca. 18–29 Min · adaptiv','Choose a Response · Conversation · Announcement · Academic Talk'],
       ['writing','12 Aufgaben · 23 Min','Build a Sentence · Write an Email (7 Min) · Academic Discussion (10 Min)'],
       ['speaking','11 Aufgaben · ca. 8 Min','Listen and Repeat (7 Sätze) · Take an Interview (4 × 45 s)']];
-    out.push(sectionTitle('Der Test', 'So ist der Test aufgebaut', 'Vier Teile, elf Aufgabentypen, insgesamt rund 90 Minuten. Reading und Listening passen sich an: Wer im ersten Block gut ist, bekommt einen schwereren zweiten Block.'));
+    out.push(sectionTitle('Der Test', 'So ist der Test aufgebaut', 'Vier Teile, zwölf Aufgabentypen, insgesamt rund 90 Minuten. Reading und Listening passen sich an: Wer im ersten Block gut ist, bekommt einen schwereren zweiten Block.'));
     out.push(h('div',{class:'about-parts'}, PARTS.map(([k,meta,types],i)=>h('div',{class:'about-part sec-'+k},
       h('span',{class:'about-num'}, '0'+(i+1)), h('h3',null, SEC[k].name), h('b',null, meta), h('p',null, types)))));
     // scoring
@@ -458,18 +537,18 @@
             h('tbody',null, [['6','29–30','28–30','29–30','28–30'],['5,5','27–28','26–27','27–28','27'],['5','24–26','22–25','24–26','25–26']].map(r=>h('tr',null, r.map((c,i)=>h('td',null, i? c : h('b',null,c))))))))),
         h('div',{class:'callout'}, h('b',null,'Was Unis meist verlangen: '), 'Viele Master-Programme in Großbritannien wollen rund 100 bis 110 Punkte auf der alten Skala, also ungefähr Band 5 bis 5,5 (C1), oft mit Mindestwerten pro Teil. Maßgeblich ist immer die Vorgabe der jeweiligen Uni.'))));
     // value proposition
-    const nItems = TYPE_ORDER.reduce((a,t)=>a+trainPool(t).length, 0);
+    const nItems = nTasks();
     const FT = freeTotals();
     const AI = SAMPLE && !AI_OFF;
     const SELF_RATE = 'Beim Sprechen misst der Trainer dein Tempo, wie schnell du anfängst und wie lange du pausierst. Die Aussprache wird nicht bewertet.';
     const FEAT = [
       ['⏱','Probetests in voller Länge', MOCKS.length+' Probetests mit genau dem Umfang des echten Tests: Reading 50 Fragen, Listening 47, Writing 12, Speaking 11. Die Zeit läuft wie in der Prüfung, jede Aufnahme spielt nur einmal, und am Ende bekommst du ein geschätztes Band von 1 bis 6 pro Teil. Keine Probetest-Aufgabe kommt im Training vor, du kennst also keine Frage vorher. Probetests sind in den Pässen enthalten.'],
-      ['◎','Training für alle elf Aufgabentypen', nItems+' eigene Übungsaufgaben, davon '+FT.free+' gratis, auf dem Niveau des schwereren zweiten Testblocks (C1 bis C2). Nach „Antwort prüfen“ siehst du die Lösung und auf Deutsch, warum sie stimmt und warum die naheliegende Falle falsch ist.'+(AI ? ' Weitere Aufgaben desselben Typs erstellt die KI auf Knopfdruck.' : '')],
+      ['◎','Training für alle zwölf Aufgabentypen', nItems+' eigene Übungsaufgaben, davon '+FT.free+' gratis, auf dem Niveau des schwereren zweiten Testblocks (C1 bis C2). Nach „Antwort prüfen“ siehst du die Lösung und auf Deutsch, warum sie stimmt und warum die naheliegende Falle falsch ist.'+(AI ? ' Weitere Aufgaben desselben Typs erstellt die KI auf Knopfdruck.' : '')],
       AI ? ['✎','Writing und Speaking mit KI-Bewertung', 'Eine KI bewertet E-Mail, Diskussionsbeitrag und Interviewantworten mit 0 bis 5 Punkten, angelehnt an die von ETS veröffentlichten Kriterien. Du bekommst Korrekturen und eine verbesserte Fassung deiner Antwort. '+SELF_RATE]
          : ['✎','Writing und Speaking selbst bewerten', 'Du bewertest E-Mail, Diskussionsbeitrag und Interviewantworten Kriterium für Kriterium mit 0 bis 5 Punkten, angelehnt an die von ETS veröffentlichten Kriterien. '+SELF_RATE],
       ['⚑','Fehlerheft und Schwächen-Training', 'Jede geprüfte Antwort wird einem Fragetyp zugeordnet, zum Beispiel Inferenz, Vokabel oder Detail. Aus deinen letzten 30 Antworten je Fragetyp ermittelt der Trainer deine drei schwächsten und stellt dazu Aufgaben zusammen, bevorzugt solche, die du noch nicht bearbeitet hast. Ins Fehlerheft kommen kurze Aufgaben schon bei einem Fehler, lange (ab 5 Fragen) unter 80 % richtig. Das Fehlerheft ist ab dem Basis-Pass enthalten, das Schwächen-Training ab dem Plus-Pass.'],
       ['✦','Formulierungshilfen und Kriterien', 'Bei E-Mail, Diskussion und Interview stehen englische Wendungen direkt neben der Aufgabe, nach Zweck sortiert, etwa „begründen“ oder „Beispiel bringen“. Bei allen Aufgaben, die mit 0 bis 5 Punkten bewertet werden (E-Mail, Diskussion, Nachsprechen, Interview), siehst du, worauf es für 4 und 5 Punkte ankommt.'],
-      ['↻','Fortschritt bleibt gespeichert', 'Jede Antwort wird sofort in diesem Browser gespeichert. Unter „Fortschritt“ siehst du Trefferquoten je Teil, deine Bewertungen und frühere Versuche. Unter „Einstellungen“ exportierst du alles als Datei und liest es auf einem anderen Gerät wieder ein.']];
+      ['↻','Fortschritt bleibt gespeichert', 'Jede Antwort wird sofort gespeichert. Mit einem kostenlosen Konto hast du deinen Stand auf all deinen Geräten, ohne Konto bleibt er in diesem Browser. Unter „Fortschritt“ siehst du Trefferquoten je Teil, deine Bewertungen und frühere Versuche.']];
     out.push(sectionTitle('Prepvio', 'Was dir dieser Trainer bringt'));
     out.push(h('div',{class:'about-feat'}, FEAT.map(([ic,t,d])=>h('div',{class:'about-f'}, h('span',{class:'about-ic'}, ic), h('h3',null,t), h('p',null,d)))));
     out.push(h('p',{class:'small muted', style:'margin-top:14px'}, 'Unabhängiges Übungsangebot, nicht mit ETS verbunden und von ETS weder unterstützt noch genehmigt. Alle Aufgaben sind eigene Übungsinhalte, Bänder sind Schätzungen.'));
@@ -478,12 +557,13 @@
   }
 
   /* Vorlese-Werkzeug: reads text the user pastes in (own copy), one time, with male/female voices. No content included. */
+  const R = {text:'', acc:'US', def:'W'};   // kept while the app is open
   function readerPanel(){
-    const R = {text:'', acc:'US', def:'W'};
     const VM = {US:{M:'buttery',W:'rounded'}, GB:{M:'buttery',W:'airy'}, AU:{M:'glassy',W:'airy'}};
     const ta = h('textarea',{rows:6, style:'width:100%', placeholder:'Text hier einfügen. Bei Gesprächen jede Zeile mit M: oder W: beginnen, zum Beispiel\nW: Hi, can I help you?\nM: Yes, I am looking for the library.', oninput:e=>{ R.text=e.target.value; }});
     const acc = h('select',{onchange:e=>{ R.acc=e.target.value; }}, h('option',{value:'US'},'Amerikanisch'), h('option',{value:'GB'},'Britisch'), h('option',{value:'AU'},'Australisch'));
     const def = h('select',{onchange:e=>{ R.def=e.target.value; }}, h('option',{value:'W'},'Frauenstimme'), h('option',{value:'M'},'Männerstimme'));
+    ta.value = R.text; acc.value = R.acc; def.value = R.def;
     const st = h('span',{class:'small muted'},'');
     const go = h('button',{class:'btn primary', onclick:()=>{
       const lines = R.text.split(/\n+/).map(x=>x.trim()).filter(Boolean).map(x=>{ const m=x.match(/^([MW])\s*[:：]\s*(.*)$/i); const g=m?m[1].toUpperCase():R.def; return {text:(m?m[2]:x), voice:VM[R.acc][g]}; }).filter(l=>l.text);
@@ -492,7 +572,7 @@
       play(lines).then(()=>{ st.textContent='Fertig'; }).catch(e=>{ st.textContent=(e&&e.code==='stopped')?'Gestoppt':'Audio nicht möglich'; }).finally(()=>{ go.disabled=false; });
     }}, 'Einmal vorlesen');
     const stop = h('button',{class:'btn ghost', onclick:()=>{ stopAudio(); st.textContent='Gestoppt'; go.disabled=false; }}, 'Stopp');
-    return h('div',{class:'panel stack-s'}, h('div',{class:'eyebrow'},'Vorlese-Werkzeug'),
+    return h('div',{class:'panel stack-s reader'}, h('div',{class:'eyebrow'},'Vorlese-Werkzeug'),
       h('p',{class:'small muted'},'Füge einen Text ein, den du selbst vorliegen hast, und lass ihn dir einmal vorlesen, wie im Listening. Mit M: und W: am Zeilenanfang sprechen Mann und Frau mit eigenen Stimmen. Der Trainer enthält selbst keine ETS-Texte.'),
       ta, h('div',{class:'row',style:'align-items:center;gap:10px;flex-wrap:wrap'}, h('span',{class:'small muted'},'Akzent'), acc, h('span',{class:'small muted'},'Zeilen ohne M:/W:'), def, go, stop, st));
   }
@@ -505,15 +585,16 @@
     const hist = store.get('history', []);
     out.push(h('div',{class:'mock-grid'}, MOCKS.map((m,i)=>{
       const open = mockOpen(i);
-      const last = hist.slice().reverse().find(x=>x.title && (x.title===m.name || x.title.startsWith(m.name+' ·')));
+      const last = hist.filter(x=>x.title===m.name && isFull(x)).pop();
+      const part = !last && hist.some(x=>x.title && x.title.startsWith(m.name));
       const kn = knownInMock(m);
       return h('article',{class:'mock'},
         h('div',{class:'mock-art', 'aria-hidden':'true'}, h('span',null, m.art||m.id)),
         h('div',{class:'mock-body'},
           h('div',{class:'row', style:'justify-content:space-between'}, h('h3',null,m.name), h('span',{class:'row', style:'gap:6px'}, open ? null : h('span',{class:'pill lock'}, h('span',{svg:IC_LOCK}), planForMock(i).pill), h('span',{class:'pill'}, m.mins||'ca. 85 Min'))),
           m.note ? h('p',{class:'small muted'}, m.note) : null,
-          last && last.overall!=null ? h('p',{class:'small'}, 'Zuletzt: ', h('b',null,'Band '+last.overall.toFixed(1)), h('span',{class:'muted'}, ' · '+new Date(last.date).toLocaleDateString('de-DE'))) : h('p',{class:'small muted'}, 'Noch nicht gemacht.'),
-          kn.length ? h('div',{class:'stack-s'}, h('p',{class:'small', style:'color:var(--warn)'}, kn.length+' Aufgaben kennst du schon aus früheren Übungen.'), (SAMPLE && !AI_OFF) ? (()=>{ const b=h('button',{class:'btn small', onclick:async()=>{ b.disabled=true; try{ const n=await refreshMock(m, name=>{ b.textContent='Ersetze '+name+' …'; }); toast(n+' bekannte Aufgaben ersetzt'); renderHome(); }catch(e){ b.disabled=false; b.textContent='Bekannte durch neue ersetzen (KI)'; toast('Ersetzen hat nicht ganz geklappt, klick nochmal für den Rest.'); renderHome(); } }}, 'Bekannte durch neue ersetzen (KI)'); return b; })() : null) : h('p',{class:'small', style:'color:var(--good)'}, 'Alle Aufgaben sind für dich neu.'),
+          last ? h('p',{class:'small'}, 'Zuletzt: ', h('b',null,'Band '+de1(last.overall)), h('span',{class:'muted'}, (last.prov?' vorläufig':'')+' · '+new Date(last.date).toLocaleDateString('de-DE'))) : h('p',{class:'small muted'}, part ? 'Bisher nur einzelne Teile gemacht.' : 'Noch nicht gemacht.'),
+          kn.length ? h('div',{class:'stack-s'}, h('p',{class:'small', style:'color:var(--warn)'}, kn.length===1 ? 'Eine Aufgabe kennst du schon.' : kn.length+' Aufgaben kennst du schon.'), (open && unlocked() && SAMPLE && !AI_OFF) ? (()=>{ const b=h('button',{class:'btn small', onclick:async()=>{ b.disabled=true; try{ const n=await refreshMock(m, name=>{ b.textContent='Ersetze '+name+' …'; }); toast(n===kn.length ? plural(n,'bekannte Aufgabe','bekannte Aufgaben')+' ersetzt' : n+' von '+kn.length+' bekannten Aufgaben ersetzt. Klick nochmal für den Rest.'); renderHome(); }catch(e){ b.disabled=false; b.textContent='Bekannte durch neue ersetzen (KI)'; toast('Ersetzen hat nicht ganz geklappt, klick nochmal für den Rest.'); renderHome(); } }}, 'Bekannte durch neue ersetzen (KI)'); return b; })() : null) : h('p',{class:'small', style:'color:var(--good)'}, 'Alle Aufgaben sind für dich neu.'),
           open ? h('button',{class:'btn primary', onclick:()=>startRun(buildMock(m))}, 'Kompletten Test starten')
                : h('button',{class:'btn primary', onclick:()=>paywall(m.name+' gibt es '+planForMock(i).where+'.')}, h('span',{class:'btn-ic', svg:IC_LOCK}), 'Freischalten im '+planForMock(i).name),
           open ? h('div',{class:'mock-parts'}, SECS.map(k=>h('button',{class:'chip-btn sec-'+k, onclick:()=>startRun(buildMock(m,k))}, h('span',{svg:SEC[k].ic}), SEC[k].name)))
@@ -522,7 +603,7 @@
     { const done = getResults().slice(0,12);
       if (done.length) out.push(h('div',{class:'panel stack-s'}, h('div',{class:'eyebrow'},'Abgeschlossene Probetests'),
         done.map(r=>h('div',{class:'row', style:'justify-content:space-between;align-items:center;gap:10px'},
-          h('div',null, h('b',null,r.title), h('div',{class:'small muted'}, new Date(r.finished).toLocaleString('de-DE'))),
+          h('div',null, h('b',null,r.title), h('div',{class:'small muted'}, new Date(r.finished).toLocaleString('de-DE',{dateStyle:'medium',timeStyle:'short'}))),
           h('button',{class:'btn small', onclick:()=>openResult(r.id)}, 'Ergebnisse ansehen'))))); }
     out.push(readerPanel());
     out.push(h('div',{class:'callout'}, h('b',null,'Tipp: '), 'Plane für einen kompletten Test 85 Minuten ohne Unterbrechung ein und nutze Kopfhörer. Du kannst jederzeit ins Hauptmenü und später fortsetzen.'));
@@ -633,7 +714,7 @@
     return det;
   }
   function insertAtCursor(ta, txt){
-    if (!ta) return; const st = ta.selectionStart ?? ta.value.length, en = ta.selectionEnd ?? ta.value.length;
+    if (!ta || ta.readOnly) return; const st = ta.selectionStart ?? ta.value.length, en = ta.selectionEnd ?? ta.value.length;
     const before = ta.value.slice(0,st), after = ta.value.slice(en);
     const pad = before && !/\s$/.test(before) ? ' ' : '';
     const t = txt.includes('…') ? txt.split('…')[0] : txt+' ';
@@ -647,7 +728,7 @@
     const ta = () => APP.querySelector('textarea');
     return h('aside',{class:'phrase-kit'},
       h('div',{class:'pk-head'}, h('span',{class:'ets-badge'},'Hilfsblock'), h('b',null,K.title)),
-      menu ? h('p',{class:'small muted'}, 'Zum Einprägen vor dem Üben. In der Aufgabe steht der Block neben dem Schreibfeld, dort fügt ein Klick die Wendung ein.') : type!=='interview' ? h('p',{class:'small muted'}, 'Klick auf eine Wendung fügt sie an der Cursorposition ein. Im echten Test gibt es keine Hilfe, also mit der Zeit weglassen.') : h('p',{class:'small muted'}, 'Zum Anschauen vor dem Sprechen. Im echten Test gibt es keine Hilfe.'),
+      menu ? h('p',{class:'small muted'}, type==='email' || type==='disc' ? 'Zum Einprägen vor dem Üben. In der Aufgabe steht der Block neben dem Schreibfeld, dort fügt ein Klick die Wendung ein.' : type==='interview' ? 'Zum Einprägen vor dem Üben. In der Aufgabe stehen die Wendungen neben den Fragen.' : 'Zum Durchlesen vor dem Üben.') : type!=='interview' ? h('p',{class:'small muted'}, 'Klick auf eine Wendung fügt sie an der Cursorposition ein. Im echten Test gibt es keine Hilfe, also mit der Zeit weglassen.') : h('p',{class:'small muted'}, 'Zum Anschauen vor dem Sprechen. Im echten Test gibt es keine Hilfe.'),
       K.groups.map(([g,list])=>h('div',{class:'pk-group'}, h('small',null,g), h('div',{class:'pk-chips'}, list.map(x=> (type!=='interview' && !menu)
         ? h('button',{class:'pk-chip', type:'button', onclick:()=>insertAtCursor(ta(), x)}, x)
         : h('span',{class:'pk-chip static'}, x))))),
@@ -673,13 +754,13 @@
     const pool = freePool(t); const nDone = pool.filter(x=>done[t+':'+x.id]).length;
     const locked = trainPool(t).length - pool.length;
     const canGen = GEN[t] && SAMPLE && !AI_OFF;
-    const genBtn = canGen ? h('button',{class:'btn small ghost', title:'Neue Aufgaben von der KI schreiben lassen', onclick:async()=>{ genBtn.disabled=true; genBtn.textContent='Erzeuge …'; try{ const ids=await generate(t); toast(ids.length+' neue KI-Aufgaben erstellt'); renderHome(); }catch(e){ genBtn.disabled=false; genBtn.textContent='+ Neue (KI)'; toast('Erzeugen hat nicht geklappt, bitte nochmal versuchen.'); } }}, '+ Neue (KI)') : null;
+    const genBtn = canGen ? h('button',{class:'btn small ghost', title:'Neue Aufgaben von der KI schreiben lassen', onclick:async()=>{ genBtn.disabled=true; genBtn.textContent='Erzeuge …'; try{ const ids=await generate(t); toast(plural(ids.length,'neue KI-Aufgabe','neue KI-Aufgaben')+' erstellt'); renderHome(); }catch(e){ genBtn.disabled=false; genBtn.textContent='+ Neue (KI)'; toast('Erzeugen hat nicht geklappt, bitte nochmal versuchen.'); } }}, '+ Neue (KI)') : null;
     return h('article',{class:'tcard tcard-xl sec-'+sk},
       h('div',{class:'tcard-head'}, h('span',{class:'tcard-ic', svg:SEC[sk].ic}),
         h('span',{class:'row', style:'gap:6px'},
           st && st.t ? h('span',{class:'pill '+(st.c/st.t>=.85?'good':st.c/st.t>=.7?'warn':'bad')}, Math.round(st.c/st.t*100)+' % richtig') : null,
-          (()=>{ const sa = ['email','disc','interview','repeat'].includes(t) ? subjAvg(t) : null; return sa ? h('span',{class:'pill '+(sa.avg>=4.5?'good':sa.avg>=3.5?'warn':'bad'), title:'Durchschnitt deiner letzten Bewertung je Aufgabe ('+sa.n+' bewertet)'}, 'Ø '+sa.avg.toFixed(1).replace('.',',')+' / 5 · ≈ Band '+pctBand(sa.avg/5).toFixed(1)) : null; })(),
-          h('span',{class:'pill free'}, pool.length+(locked ? ' gratis' : ' Aufgaben')))),
+          (()=>{ const sa = ['email','disc','interview','repeat'].includes(t) ? subjAvg(t) : null; return sa ? h('span',{class:'pill '+(sa.avg>=4.5?'good':sa.avg>=3.5?'warn':'bad'), title:'Durchschnitt deiner letzten Bewertung je Aufgabe ('+sa.n+' bewertet)'}, 'Ø '+sa.avg.toFixed(1).replace('.',',')+' / 5 · ≈ Band '+de1(pctBand(sa.avg/5))) : null; })(),
+          h('span',{class:'pill free'}, locked ? own(pool).length+' gratis' : plural(pool.length,'Aufgabe','Aufgaben')))),
       h('h3',null, T.name),
       h('div',{class:'tcard-txt'},
         h('div',null, h('b',null,'So läuft es'), h('p',null, T.de)),
@@ -701,7 +782,7 @@
     if (TRAIN_SEC==='all'){
       const mist = mistakeKeys(); const weak = weaknesses();
       const top = h('div',{class:'train-top'});
-      if (mist.length) top.append(h('div',{class:'mini-card'}, h('div',null, h('b',null,'Fehlerheft'), h('div',{class:'small muted'}, mist.length+' Aufgaben zum Wiederholen')), h('button',{class:'btn small primary', onclick:()=>startRun(buildMistakeRun())}, 'Wiederholen')));
+      if (mist.length) top.append(h('div',{class:'mini-card'}, h('div',null, h('b',null,'Fehlerheft'), h('div',{class:'small muted'}, plural(mist.length,'Aufgabe','Aufgaben')+' zum Wiederholen')), h('button',{class:'btn small primary', onclick:()=>startRun(buildMistakeRun())}, 'Wiederholen')));
       if (weak.length){ const b=h('button',{class:'btn small', onclick:()=>startTargeted(b)}, 'Starten'); top.append(h('div',{class:'mini-card'}, h('div',null, h('b',null,'Schwächen gezielt trainieren'), h('div',{class:'small muted'}, weak.slice(0,3).map(w=>SKILL_DE[w.skill]||w.skill).join(' · '))), b)); }
       if (top.childElementCount) out.push(top);
     }
@@ -751,8 +832,8 @@
       const avg = scored.length ? scored.reduce((p,q)=>p+q,0)/scored.length : null;
       const ids = new Set(list.map(a=>a.id));
       const last = Math.max(...list.map(a=>a.date));
-      return h('tr',null, h('td',null, TYPES[t].name), h('td',null, list.length+' Versuche · '+ids.size+' Aufgaben'), h('td',null, scored.length+' bewertet'),
-        h('td',null, avg!=null ? h('span',{class:'pill '+(avg>=4.5?'good':avg>=3.5?'warn':'bad')}, avg.toFixed(1)+' / 5 · ≈ Band '+pctBand(avg/5).toFixed(1)) : h('span',{class:'muted'},'–')),
+      return h('tr',null, h('td',null, TYPES[t].name), h('td',null, plural(list.length,'Versuch','Versuche')+' · '+plural(ids.size,'Aufgabe','Aufgaben')), h('td',null, scored.length+' bewertet'),
+        h('td',null, avg!=null ? h('span',{class:'pill '+(avg>=4.5?'good':avg>=3.5?'warn':'bad')}, de1(avg)+' / 5 · ≈ Band '+de1(pctBand(avg/5))) : h('span',{class:'muted'},'–')),
         h('td',{class:'small muted'}, new Date(last).toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit'})));
     }).filter(Boolean);
     wrap.append(h('div',{class:'panel tbl-wrap item-list'}, h('table',null,
@@ -762,7 +843,7 @@
       const it = byId(a.type,a.id); const sc = attScore(a);
       return h('tr',null, h('td',{class:'small muted'}, new Date(a.date).toLocaleString('de-DE',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})),
         h('td',null, TYPES[a.type].name+(it? ': '+itemLabel(a.type,it):'')),
-        h('td',null, sc!=null ? h('span',{class:'pill'}, (Math.round(sc*10)/10)+' / 5') : h('span',{class:'pill warn'}, a.draft?'nicht abgeschlossen':'nicht bewertet')),
+        h('td',null, sc!=null ? h('span',{class:'pill'}, num(Math.round(sc*10)/10)+' / 5') : h('span',{class:'pill warn'}, a.draft?'nicht abgeschlossen':'nicht bewertet')),
         h('td',{style:'text-align:right'}, h('button',{class:'btn small ghost', onclick:()=>{ const list=attemptsFor(a.type,a.id); renderAttempt(a.type,a.id, Math.max(0,list.findIndex(x=>x.key===a.key))); }}, 'Ansehen')));
     })))));
     return wrap;
@@ -776,13 +857,13 @@
     out.push(patternsPanel());
     const hist = store.get('history', []);
     if (hist.length){
-      out.push(sectionTitle(null, 'Verlauf der Probetests'));
+      out.push(sectionTitle(null, 'Verlauf der Probetests', hist.some(x=>x.prov) ? '* vorläufig, dir fehlt noch eine Bewertung in Writing oder Speaking.' : null));
       out.push(h('div',{class:'panel tbl-wrap'}, h('table',null,
         h('thead',null,h('tr',null,['Datum','Test','R','L','W','S','Gesamt','≈ 0–120'].map(x=>h('th',null,x)))),
         h('tbody',null, hist.slice().reverse().map(r=>h('tr',null,
           h('td',null,new Date(r.date).toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit'})+' '+new Date(r.date).toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'})),
-          h('td',null,r.title), SECS.map(k=>h('td',null, r.b[k]!=null? r.b[k].toFixed(1):'–')),
-          h('td',null,h('b',null, r.overall!=null? r.overall.toFixed(1):'–')), h('td',null, r.overall!=null? CONC[r.overall]:'–')))))));
+          h('td',null,r.title), SECS.map(k=>h('td',null, de1(r.b[k]))),
+          h('td',null,h('b',null, isFull(r) ? de1(r.overall)+(r.prov?' *':'') : '–')), h('td',null, isFull(r) ? CONC[r.overall]:'–')))))));
     }
     return out;
   }
@@ -795,6 +876,16 @@
     document.body.append(a); a.click(); setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 500);
     toast('Datei gespeichert. Auf dem anderen Gerät unter „Einstellungen“ einlesen.');
   }
+  /* collect the keys first: the browser may reorder them while entries are removed */
+  function clearProgress(){ Object.keys(localStorage).filter(k=>k.startsWith('toefl.')).forEach(k=>localStorage.removeItem(k)); }
+  /* Reload once the account has the new state. Reloading while an older upload is still on its way
+     would let that upload win and bring the old progress back. */
+  function reloadSaved(left){
+    let open = false;
+    try{ const m = JSON.parse(localStorage.getItem('prepvio.sync')||'null'); const A = window.prepvioAccount;
+      open = !!(m && A && A.user() && Object.keys(m.dirty||{}).some(k=>k.startsWith('toefl.'))); }catch(e){}
+    if (open && left > 0) setTimeout(()=>reloadSaved(left-200), 200); else location.reload();
+  }
   function importData(file){
     const rd = new FileReader();
     rd.onload = () => {
@@ -802,9 +893,9 @@
         const data = JSON.parse(String(rd.result));
         if (!data || (data.app!=='prepvio' && data.app!=='bandsix') || typeof data.keys!=='object') throw 0;
         const keys = Object.keys(data.keys).filter(k=>k.startsWith('toefl.') && typeof data.keys[k]==='string');
-        for (let i=localStorage.length-1;i>=0;i--){ const k=localStorage.key(i); if (k && k.startsWith('toefl.')) localStorage.removeItem(k); }
+        clearProgress();
         for (const k of keys) localStorage.setItem(k, data.keys[k]);
-        toast('Fortschritt eingelesen.'); setTimeout(()=>location.reload(), 600);
+        toast('Fortschritt eingelesen.'); setTimeout(()=>reloadSaved(6000), 600);
       }catch(e){ toast('Diese Datei ist keine Prepvio-Sicherung.'); }
     };
     rd.readAsText(file);
@@ -822,9 +913,10 @@
     const file = h('input',{type:'file', accept:'application/json,.json', hidden:true, onchange:e=>{ const f=e.target.files[0]; if (f) importData(f); }});
     let armed = false;
     const reset = h('button',{class:'btn ghost danger', onclick:()=>{
-      if (!armed){ armed=true; reset.textContent='Wirklich alles löschen?'; setTimeout(()=>{ armed=false; reset.textContent='Fortschritt zurücksetzen'; }, 4000); return; }
-      for (let i=localStorage.length-1;i>=0;i--){ const k=localStorage.key(i); if (k && k.startsWith('toefl.')) localStorage.removeItem(k); }
-      location.reload(); }}, 'Fortschritt zurücksetzen');
+      if (!armed){ armed=true; reset.textContent='Wirklich alles löschen?'; setTimeout(()=>{ if (reset.disabled) return; armed=false; reset.textContent='Fortschritt zurücksetzen'; }, 4000); return; }
+      clearProgress();
+      reset.disabled = true; reset.textContent = 'Wird gelöscht …';
+      reloadSaved(6000); }}, 'Fortschritt zurücksetzen');
     out.push(h('div',{class:'panel row'}, h('button',{class:'btn primary', onclick:exportData}, 'Fortschritt exportieren'), h('button',{class:'btn', onclick:()=>file.click()}, 'Sicherung einlesen'), file, h('span',{class:'spacer', style:'flex:1'}), reset));
     out.push(h('p',{style:'margin-top:18px'}, h('button',{class:'link-btn', onclick:()=>window.dispatchEvent(new Event('prepvio:landing'))}, '← Zur Prepvio-Startseite')));
     return out;
@@ -865,7 +957,7 @@
       top.push(stageBanner({kicker: ey ? ey.textContent : '', title: sh.querySelector('h2').textContent, sub: sub ? sub.textContent : null}));
       if (isEl(v[0],'train-nav')) top.push(v.shift());
     }
-    if (TAB!=='start'){ const rb = resumeBar(); if (rb) v.unshift(rb); }
+    if (TAB==='tests' || TAB==='training'){ const rb = resumeBar(TAB==='tests' ? 'exam' : 'train', 2); if (rb) v.unshift(rb); }
     const groups = []; let cur = [];
     for (const n of v){ if (isEl(n,'sec-head') && n.querySelector('.eyebrow') && cur.length){ groups.push(cur); cur = []; } cur.push(n); }
     if (cur.length) groups.push(cur);
@@ -912,7 +1004,8 @@
     }
     if (RUN.mode==='train' && (u.type==='email'||u.type==='disc')){
       const r = curResp(); const slot = h('div',{class:'panel stack-s task-eval'});
-      const show = () => { slot.replaceChildren(h('b',null,'Bewertung dieser Aufgabe'), scoringBlock(u.type, u, r, ()=>{}), taskDoneRow()); };
+      const show = () => { slot.replaceChildren(h('b',null,'Bewertung dieser Aufgabe'), scoringBlock(u.type, u, r, lock), taskDoneRow()); lock(); };
+      const lock = () => { if (!r.ai) return; const ta = wrap.querySelector('textarea'); if (ta && !ta.readOnly){ ta.readOnly = true; ta.after(h('div',{class:'small muted'}, 'Dein Text ist bewertet und bleibt so stehen. Für einen neuen Versuch startest du die Aufgabe noch einmal.')); } };
       const go = h('button',{class:'btn primary', onclick:()=>{ if (!wordCount(r.text)) return toast('Schreib zuerst deinen Text.'); saveRun(true); show(); if (!r.ai && r.score==null) autoAI(slot); }}, 'Fertig, jetzt bewerten');
       if (r.ai || r.score!=null) show(); else slot.append(h('div',{class:'row', style:'justify-content:space-between'}, h('span',{class:'small muted'}, 'Bewerte diese Aufgabe sofort und entscheide dann, ob du weitermachst.'), go));
       const col = wrap.querySelector('.split > :last-child'); if (col) col.append(slot); else wrap.append(slot);
@@ -953,7 +1046,7 @@
     const pills = kids.find(k=>k.classList && k.classList.contains('row') && k.querySelector('.pill'));
     const actions = kids.find(k=>k!==back && k.classList && k.classList.contains('row') && k.querySelector('.btn'));
     const meta = pills ? [...pills.querySelectorAll('.pill')].map(p=>p.textContent) : [];
-    if (['email','disc','interview','repeat'].includes(t)){ const sa = subjAvg(t); if (sa) meta.push('Ø '+sa.avg.toFixed(1).replace('.',',')+' / 5 · ≈ Band '+pctBand(sa.avg/5).toFixed(1)+' ('+sa.n+' bewertet)'); }
+    if (['email','disc','interview','repeat'].includes(t)){ const sa = subjAvg(t); if (sa) meta.push('Ø '+sa.avg.toFixed(1).replace('.',',')+' / 5 · ≈ Band '+de1(pctBand(sa.avg/5))+' ('+sa.n+' bewertet)'); }
     if (actions) actions.querySelectorAll('.btn:not(.primary)').forEach(b=>b.classList.add('glass'));
     const banner = stageBanner({sec:T.sec, kicker:SEC_LABEL[T.sec]+' · '+SEC[T.sec].de, title:T.name, sub:T.de, meta, actions:actions||null});
     titleBlock.replaceWith(banner); if (pills) pills.remove();
@@ -968,8 +1061,8 @@
         if (cells[1]) cells[1].replaceChildren(h('span',{class:'pill lock'}, h('span',{svg:IC_LOCK}), 'Pass'));
         if (cells[2]) cells[2].replaceChildren(h('button',{class:'btn small', onclick:()=>paywall('Mehr Aufgaben für '+T.name)}, 'Freischalten'));
       });
-      const nFree = freePool(t).length;
-      if (nFree < items.length) tbl.closest('.panel').before(h('p',{class:'small muted'}, nFree+' von '+items.length+' Aufgaben sind kostenlos. Die übrigen gibt es bald als Aufgabenpaket.'));
+      const nFree = own(freePool(t)).length;
+      if (nFree < own(items).length) tbl.closest('.panel').before(h('p',{class:'small muted'}, nFree+' von '+own(items).length+' Aufgaben sind kostenlos. Die übrigen gibt es ab dem Basis-Pass.'));
       const doneT = store.get('done', {}); const openFree = freePool(t).filter(x=>!doneT[t+':'+x.id]).length;
       actions && actions.querySelectorAll('.btn').forEach(b=>{
         if (b.textContent==='Alle üben') b.textContent = 'Alle Gratis-Aufgaben üben';
@@ -987,7 +1080,7 @@
     if (RUN && RUN.mode==='train'){
       const panel = wrap.querySelector(':scope > .panel');
       const big = panel && /\d+ \/ \d+/.test(panel.firstElementChild?.textContent||'') ? panel.firstElementChild.textContent : null;
-      const sub = panel ? (panel.querySelector('p')?.textContent||'') : '';
+      const sub = big ? (panel.querySelector('p')?.textContent||'') : '';
       const title = wrap.querySelector('h1')?.textContent || RUN.title;
       const eb = wrap.querySelector(':scope > .eyebrow'); const h1 = wrap.querySelector(':scope > h1');
       const banner = stageBanner({sec:RUN.secs[0].key, kicker:'Training beendet', title, sub, big, bigSub: big ? 'richtig' : null});
@@ -1001,6 +1094,23 @@
     const banner = stageBanner({kicker:'Auswertung · Schätzung', title:RUN.title, sub:'Geschätztes Band aus deinen Antworten. Der echte Test ist adaptiv, rechne mit ±0,5 Band.', big:(overall && overall!=='–')?overall:null, bigSub:overSub||''});
     if (head) head.replaceWith(banner);
   };
+
+  /* ---------- browser Back: from a task, a result or a task list to the app's own pages ----------
+     One history entry is enough. A run is saved exactly like with "← Hauptmenü". */
+  let pushed = false;
+  const inApp = () => document.body.classList.contains('in-app');
+  function pushEntry(){ if (pushed || !inApp()) return; try { history.pushState({prepvio:'inner'}, ''); pushed = true; } catch(e){} }
+  for (const f of ['renderUnit','renderType','renderAttempt','renderResults','renderLockedResult']){
+    const orig = window[f]; window[f] = function(){ const out = orig.apply(this, arguments); if (VIEW!=='home') pushEntry(); return out; };
+  }
+  window.addEventListener('popstate', () => {
+    if (!pushed) return; pushed = false;
+    if (!inApp()) return;
+    closePaywall();
+    if (VIEW==='run'){ const ok = saveRun(true); if (VIEW==='run') goHome(true); if (ok) toast(RUN_SAVED_MSG); }
+    else if (VIEW!=='home') goHome(true);
+    else if (TAB!=='start') setTab('start');
+  });
 
   // The engine rendered its own home before this script loaded; replace it.
   if (VIEW==='home') renderHome(); else renderBar();

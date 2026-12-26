@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 // Legal pages must be reachable from every page, carry the trademark notices,
 // and must not go live with unfilled placeholders (deploy runs these tests first).
 const LEGAL = ['impressum', 'datenschutz', 'nutzungsbedingungen', 'widerruf'];
-const PAGES = ['index', ...LEGAL];
+const PAGES = ['index', ...LEGAL, '404'];
 const read = (n: string) => readFileSync(`${n}.html`, 'utf8');
 
 describe('legal pages', () => {
@@ -16,7 +16,7 @@ describe('legal pages', () => {
   it('every page links to all legal pages and carries the ETS/IELTS notices', () => {
     for (const p of PAGES) {
       const html = read(p);
-      for (const n of LEGAL) expect(html, `${p} -> ${n}`).toContain(`href="${n}.html"`);
+      for (const n of LEGAL) expect(html, `${p} -> ${n}`).toContain(`href="/${n}.html"`);
       expect(html, p).toContain('Dieses Angebot wird von ETS weder unterstützt noch genehmigt.');
       expect(html, p).toContain('IELTS® ist eine eingetragene Marke');
       expect(html, p).toContain('KI-Hinweis');

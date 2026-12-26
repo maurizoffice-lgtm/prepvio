@@ -12,8 +12,9 @@ export const onRequestGet = handle(async ({ request, env }) => {
   const data = {
     exportedAt: new Date(now()).toISOString(),
     account: { ...publicUser(user), adultConfirmedAt: (user as { adult_confirmed_at?: number }).adult_confirmed_at ?? null, lastLogin: user.last_login_at ?? null },
-    purchases: await all('SELECT exam, product, created_at, source FROM purchases WHERE user_id = ? ORDER BY created_at'),
-    aiCalls: await all('SELECT exam, bucket, created_at FROM ai_calls WHERE user_id = ? ORDER BY created_at'),
+    purchases: await all('SELECT exam, product, created_at, source, code FROM purchases WHERE user_id = ? ORDER BY created_at'),
+    mails: await all('SELECT to_addr, kind, subject, ok, created_at FROM mail_log WHERE user_id = ? ORDER BY created_at'),
+    aiCalls: await all('SELECT exam, bucket, created_at, in_tokens, out_tokens FROM ai_calls WHERE user_id = ? ORDER BY created_at'),
     devices: (await all<{ created_at: number; last_seen: number; user_agent: string | null }>('SELECT created_at, last_seen, user_agent FROM sessions WHERE user_id = ?'))
       .map((s) => ({ device: deviceName(s.user_agent), since: s.created_at, lastSeen: s.last_seen })),
     progress: Object.fromEntries(progress.map((p) => { let v: unknown = p.v; try { v = JSON.parse(p.v); } catch { /* keep text */ } return [p.k, v]; })),

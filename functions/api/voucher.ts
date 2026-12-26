@@ -28,19 +28,28 @@ export const onRequestPost = handle(async ({ request, env }) => {
   const v = parseVouchers(env.VOUCHERS).get(code);
   if (!v) throw new HttpError(400, 'voucher_invalid');
   const ref = await sha256('voucher:' + code);
-  const used = await env.DB.prepare('SELECT COUNT(*) AS n, SUM(user_id = ?) AS mine FROM purchases WHERE source = ? AND instr(ref, ?) = 1')
-    .bind(user.id, 'voucher', ref + ':')
-    .first<{ n: number; mine: number | null }>();
-  if ((used?.mine ?? 0) > 0) throw new HttpError(409, 'voucher_used');
-  if ((used?.n ?? 0) >= v.max) throw new HttpError(409, 'voucher_exhausted');
+  const mine = await env.DB.prepare("SELECT 1 AS x FROM purchases WHERE source = 'voucher' AND ref = ?").bind(`${ref}:${user.id}`).first();
+  if (mine) throw new HttpError(409, 'voucher_used');
   const t = now();
-  if (v.product === 'addon') {
-    const ent = (await loadEntitlements(env.DB, user.id, t))[v.exam];
-    if (ent.owned >= MAX_MOCKS) throw new HttpError(409, 'all_mocks_owned');
-  }
-  await env.DB.prepare('INSERT INTO purchases (id, user_id, exam, product, created_at, source, ref, code) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-    .bind(crypto.randomUUID(), user.id, v.exam, v.product, t, 'voucher', `${ref}:${user.id}`, code)
-    .run();
+  const before = (await loadEntitlements(env.DB, user.id, t))[v.exam];
+  if (v.product === 'addon' && before.owned >= MAX_MOCKS) throw new HttpError(409, 'all_mocks_owned');
+  // An extension needs a pass to extend (a running or an expired one).
+  if (v.product === 'extend' && !before.plan) throw new HttpError(409, 'needs_pass');
+  // Count and insert in one statement, so people redeeming at the same moment cannot exceed the maximum.
+  const row = await env.DB.prepare(
+    `INSERT INTO purchases (id, user_id, exam, product, created_at, source, ref, code)
+     SELECT ?1, ?2, ?3, ?4, ?5, 'voucher', ?6, ?7
+     WHERE (SELECT COUNT(*) FROM purchases WHERE source = 'voucher' AND instr(ref, ?8) = 1)
+         + COALESCE((SELECT n FROM voucher_deleted WHERE ref = ?9), 0) < ?10
+     RETURNING id`,
+  )
+    .bind(crypto.randomUUID(), user.id, v.exam, v.product, t, `${ref}:${user.id}`, code, `${ref}:`, ref, v.max)
+    .first()
+    .catch((e: unknown) => {
+      if (/unique/i.test(String(e))) throw new HttpError(409, 'voucher_used'); // a double click
+      throw e;
+    });
+  if (!row) throw new HttpError(409, 'voucher_exhausted');
   const ent = (await loadEntitlements(env.DB, user.id, t))[v.exam];
   return json({ ok: true, exam: v.exam, product: v.product, entitlement: ent });
 });

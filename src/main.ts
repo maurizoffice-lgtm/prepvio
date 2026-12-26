@@ -7,6 +7,7 @@ import './landing.css';
 import { createRuntime } from './runtime';
 import './account.css';
 import { account } from './account';
+import { dialogClosed, dialogOpened, trapFocus } from './dialog';
 import { LEGACY_FILES } from './generated/legacy-files';
 import { IELTS_FILES } from './generated/ielts-files';
 
@@ -142,10 +143,18 @@ function showLanding() {
 }
 
 const dialog = document.getElementById('examDialog');
-function closeDialog() { if (dialog) dialog.hidden = true; }
+function closeDialog() {
+  if (!dialog || dialog.hidden) return;
+  dialog.hidden = true;
+  dialogClosed(dialog);
+}
+if (dialog) trapFocus(dialog);
 function openDialog() {
   if (!dialog) { void startApp(); return; }
+  dialogOpened(dialog);
   dialog.hidden = false;
+  const note = document.getElementById('examDialogNote');
+  if (note) note.hidden = !needsAccount();
   dialog.querySelector<HTMLElement>('[data-pick]')?.focus();
 }
 dialog?.addEventListener('click', (e) => {
@@ -178,7 +187,8 @@ window.addEventListener('prepvio:landing', () => {
  * Compare with the live build id and, if it differs, load the page under a fresh URL once.
  */
 async function ensureLatest() {
-  if (import.meta.env.DEV) return;
+  // A reset link or notice is already taken out of the address; reloading now would lose it.
+  if (import.meta.env.DEV || account.arrived()) return;
   try {
     const r = await fetch(`${BASE}version.json?t=${Date.now()}`, { cache: 'no-store' });
     if (!r.ok) return;
@@ -187,7 +197,9 @@ async function ensureLatest() {
     const guard = `prepvio.reloaded.${id}`;
     if (sessionStorage.getItem(guard)) return;
     sessionStorage.setItem(guard, '1');
-    location.replace(`${location.pathname}?v=${id}`);
+    const q = new URLSearchParams(location.search);
+    q.set('v', id);
+    location.replace(`${location.pathname}?${q}${location.hash}`);
   } catch { /* offline or storage blocked: keep the current version */ }
 }
 void ensureLatest();
@@ -195,10 +207,13 @@ void ensureLatest();
 // Every visit opens the landing page first. Only a reload in a tab that is
 // already training goes straight back in (old #dashboard links are ignored).
 let inApp = false;
+/** A link to a part of the landing page ("/#preise"), e.g. from the account page. */
+const section = /^#[\w-]+$/.test(location.hash) ? landing.querySelector<HTMLElement>(location.hash) : null;
 try { inApp = sessionStorage.getItem(IN_APP_KEY) === '1'; } catch { /* ignore */ }
-if (inApp) void startApp();
+if (inApp && !section) void startApp();
 else {
   showLanding();
+  section?.scrollIntoView();
   // back from the confirmation link or Google with a test picked before: straight into training
   void accountReady().then(() => { const p = pending(); if (p && account.user()) { setPending(null); void startApp(p); } });
 }

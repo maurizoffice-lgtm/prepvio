@@ -14,7 +14,7 @@
 .kt-jump{display:flex;gap:8px;flex-wrap:wrap;margin-top:28px}
 .kt-jump a{color:#fff;text-decoration:none;font-size:14px;font-weight:600;padding:7px 12px;border-radius:999px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);transition:background .2s}
 .kt-jump a:hover{background:rgba(255,255,255,.18)}
-.kt-body{display:grid;gap:22px;padding-top:clamp(24px,4vw,44px);padding-bottom:clamp(48px,7vw,90px)}
+.kt-body{display:grid;grid-template-columns:minmax(0,1fr);gap:22px;padding-top:clamp(24px,4vw,44px);padding-bottom:clamp(48px,7vw,90px)}
 .kt-card{background:var(--surface);border:1px solid var(--line);border-radius:24px;padding:clamp(20px,3vw,30px);box-shadow:var(--shadow);scroll-margin-top:84px}
 .kt-card h2{font-family:var(--f-display);font-size:22px;letter-spacing:-.03em;margin:0 0 4px}
 .kt-sub{color:var(--muted);margin:0 0 18px}
@@ -24,7 +24,7 @@
 .kt-pass.on{background:linear-gradient(160deg,#efeaff,#fff 60%);border-color:#cfc6ff}
 .kt-pass-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px}
 .kt-pass-head b,.kt-prog > b{font-family:var(--f-display);font-size:18px}
-.kt-pill{font-size:12.5px;font-weight:700;padding:4px 10px;border-radius:999px;background:#fff;border:1px solid var(--line);color:var(--muted)}
+.kt-pill{white-space:nowrap;font-size:12.5px;font-weight:700;padding:4px 10px;border-radius:999px;background:#fff;border:1px solid var(--line);color:var(--muted)}
 .kt-pill.ok{background:#5b4bff;border-color:#5b4bff;color:#fff}
 .kt-pass dl,.kt-dl{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;margin:0 0 14px;font-size:14.5px}
 .kt-pass dt,.kt-dl dt{color:var(--muted)}
@@ -52,6 +52,7 @@
 .kt-devices li{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:var(--surface-2)}
 .kt-devices li div{display:grid}
 .kt-devices span{font-size:13.5px;color:var(--muted)}
+.kt-scroll{overflow-x:auto}
 .kt-table{width:100%;border-collapse:collapse;font-size:14.5px}
 .kt-table th{text-align:left;color:var(--muted);font-weight:600;padding:8px 10px;border-bottom:1px solid var(--line)}
 .kt-table td{padding:10px;border-bottom:1px solid var(--line)}
@@ -62,3 +63,4 @@
 .kt-danger:hover{filter:brightness(.95)}
 
 @media (max-width:560px){.kt-pass dl,.kt-dl{grid-template-columns:1fr;gap:0 0}.kt-pass dd,.kt-dl dd{margin:0 0 8px;font-weight:600}}
+@media (max-width:560px){.kt-table th,.kt-table td{padding-left:4px;padding-right:8px}}

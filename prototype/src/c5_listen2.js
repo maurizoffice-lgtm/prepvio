@@ -36,7 +36,7 @@ POOL.lconv.push(
  {id:"cv16", setting:"Two classmates after a lecture",
   lines:[["W","rounded","Did you catch what she said about the midterm? I totally zoned out."],["M","buttery","Yeah, so, it's not gonna be multiple choice anymore. It's two essay questions, and you pick one."],["W","rounded","Wait, seriously? That's way harder."],["M","buttery","I mean, kind of, but she also said she'd post a list of like five possible topics next week."],["W","rounded","Oh, okay, so it's basically prep the five and you're good."],["M","buttery","Pretty much. Wanna split them up? You take two, I take three?"]],
   qs:[
-   {q:"What change does the man report?", o:["The midterm has been cancelled","The midterm will have essay questions instead of multiple choice","The midterm will be online","There will be five essay questions to answer"], a:1, ex:"Zwei Essayfragen, eine wählen statt Multiple Choice."},
+   {q:"What change does the man report?", o:["The midterm has been canceled","The midterm will have essay questions instead of multiple choice","The midterm will be online","There will be five essay questions to answer"], a:1, ex:"Zwei Essayfragen, eine wählen statt Multiple Choice."},
    {q:"What does the man suggest?", o:["Asking the professor for more time","Dividing up the preparation of the topics","Studying alone","Skipping the midterm"], a:1, ex:"„Wanna split them up?“."}
   ]},
  {id:"cv17", setting:"Student and IT help desk",
@@ -84,9 +84,9 @@ POOL.lann.push(
    {q:"What should passengers going to the library do?", o:["Stay on until the end of the line","Get off at Fifth and walk","Take a different bus from City Hall","Ask the driver to stop on Oak"], a:1, ex:"An der Fifth aussteigen und fünf Minuten laufen."}
   ]},
  {id:"an10", v:"rounded", setting:"Professor's voicemail to the class",
-  s:"Hi everyone, it's Professor Grant. I'm stuck at the airport, my flight got cancelled, so tomorrow's class is off. Don't worry about the reading quiz, we'll just do it next week. But please still post your discussion response by Thursday night, that deadline hasn't changed.",
+  s:"Hi everyone, it's Professor Grant. I'm stuck at the airport, my flight got canceled, so tomorrow's class is off. Don't worry about the reading quiz, we'll just do it next week. But please still post your discussion response by Thursday night, that deadline hasn't changed.",
   qs:[
-   {q:"Why is tomorrow's class cancelled?", o:["The professor is ill","The professor's travel plans were disrupted","The classroom is unavailable","The quiz has been moved online"], a:1, ex:"Flug annulliert."},
+   {q:"Why is tomorrow's class canceled?", o:["The professor is ill","The professor's travel plans were disrupted","The classroom is unavailable","The quiz has been moved online"], a:1, ex:"Flug annulliert."},
    {q:"What must students still do this week?", o:["Take the reading quiz","Post their discussion response","Email the professor","Attend an online session"], a:1, ex:"Die Abgabe der Diskussionsantwort bis Donnerstag bleibt."}
   ]},
  {id:"an11", v:"buttery", setting:"Gym announcement",

@@ -24,6 +24,10 @@ interface Shape {
   /** Puts entries back together (already in order: account first, then new ones from this device). */
   join(list: Entry[]): unknown;
   time?(v: any): number;
+  /** What tells two states of an entry apart (default: everything in it). */
+  sig?(v: any): unknown;
+  /** Both devices changed the entry: how to join them (default: the newer one wins). */
+  both?(newer: any, older: any): any;
 }
 
 const isObj = (x: unknown): x is Obj => !!x && typeof x === 'object' && !Array.isArray(x);
@@ -82,6 +86,29 @@ const nested = (asList: boolean, cap: number): Shape => ({
   },
 });
 
+/** `a`, with gaps filled from `b` (answers given on the other device). */
+function fill(a: any, b: any): any {
+  if (a == null || a === '') return b ?? a;
+  if (Array.isArray(a) && Array.isArray(b)) return Array.from({ length: Math.max(a.length, b.length) }, (_, i) => fill(a[i], b[i]) ?? null);
+  if (isObj(a) && isObj(b)) return Object.fromEntries([...new Set([...Object.keys(b), ...Object.keys(a)])].map((k) => [k, fill(a[k], b[k])]));
+  return a;
+}
+const savedAt = (v: any) => Number(v?.savedAt) || 0;
+/** An open test or training. The trainers set `savedAt` only when an answer or the position changed, not when
+ *  just the clock ran, so an idle device never looks newer. If both went on, no answer is dropped, and the
+ *  foreign `tab` makes an open page let go of its own, now incomplete copy. */
+const run = {
+  time: savedAt,
+  sig: savedAt,
+  both: (n: any, o: any) => ((n?.rid ?? n?.id) !== (o?.rid ?? o?.id) ? n
+    : { ...n, resp: fill(n.resp || {}, o.resp || {}), checked: { ...o.checked, ...n.checked }, savedAt: savedAt(n) + 1, tab: 'sync' }),
+};
+const single: Shape = {
+  split: (x) => (isObj(x) ? [{ id: 'run', v: x }] : []),
+  join: (l) => l[0]?.v ?? null,
+  ...run,
+};
+
 const d = (v: any) => Number(v?.d) || 0;
 const date = (v: any) => Number(v?.date ?? v?.d) || 0;
 const strings: Shape = {
@@ -98,7 +125,7 @@ const SHAPES: Record<string, Shape> = {
   'toefl.history': list((x) => String(x.id), date, 30),
   'toefl.attempts': list((x) => String(x.key), date, 1500),
   'toefl.wpatterns': list((x) => `${x.key}|${x.cat}|${x.quote}`, date, 400),
-  'toefl.runs': map((v) => Number(v?.savedAt) || 0),
+  'toefl.runs': { ...map(), ...run },
   'toefl.results': map((v) => Number(v?.finished) || 0, 15),
   'toefl.mockSwap': nested(false, 0),
   'toefl.gen': nested(true, 120),
@@ -111,10 +138,14 @@ const SHAPES: Record<string, Shape> = {
   'ielts.wrong': list((w) => `${w.d}|${w.id}|${w.q}|${w.your}`, date, 400),
   'ielts.history': list((x) => String(x.id ?? `${x.d}|${x.mock ?? x.name}`), date, 100),
   'ielts.results': list((x) => String(x.id), date, 8),
+  'ielts.run': single,
+  'ielts.run.train': single,
   'ielts.settings': map(),
 };
 /** {skill: {c, t, recent?}}: sums that both devices add to. */
 const COUNTERS = new Set(['toefl.stats', 'toefl.skills']);
+/** Keys that are merged entry by entry. */
+export const MERGED_KEYS = [...Object.keys(SHAPES), ...COUNTERS];
 
 const parse = (raw: string | null): any => {
   if (raw == null) return null;
@@ -126,7 +157,7 @@ const entryHash = (v: unknown) => hash(JSON.stringify(v) ?? '').slice(-7);
 export function baseOf(key: string, raw: string | null): Base {
   const out: Base = { h: raw == null ? '' : hash(raw) };
   const shape = SHAPES[key];
-  if (shape) out.i = Object.fromEntries(shape.split(parse(raw)).map((e) => [entryHash(e.id), entryHash(e.v)]));
+  if (shape) out.i = Object.fromEntries(shape.split(parse(raw)).map((e) => [entryHash(e.id), entryHash(shape.sig ? shape.sig(e.v) : e.v)]));
   else if (COUNTERS.has(key)) out.v = parse(raw) || {};
   return out;
 }
@@ -135,7 +166,14 @@ function mergeCounters(base: Obj | null, local: Obj, remote: Obj): Obj {
   const out: Obj = {};
   for (const k of new Set([...Object.keys(remote), ...Object.keys(local)])) {
     const l = local[k], r = remote[k];
-    if (!l || !r) { out[k] = l || r; continue; }
+    if (!l || !r) {
+      // Known before but missing on one side: progress was reset there, only what came since counts.
+      const x = l || r, b = base?.[k];
+      if (!b) { out[k] = x; continue; }
+      const t = (Number(x.t) || 0) - (Number(b.t) || 0);
+      if (t > 0) out[k] = { ...x, t, c: Math.min(t, Math.max(0, (Number(x.c) || 0) - (Number(b.c) || 0))), ...(Array.isArray(x.recent) ? { recent: x.recent.slice(-t) } : {}) };
+      continue;
+    }
     if (!base) { out[k] = (l.t || 0) >= (r.t || 0) ? l : r; continue; } // no idea what was counted twice
     const b = base[k] || {};
     const plus = (f: string) => (Number(r[f]) || 0) + Math.max(0, (Number(l[f]) || 0) - (Number(b[f]) || 0));
@@ -169,6 +207,7 @@ export function merge(key: string, base: Base | null, local: string | null, remo
   if (!shape) return remote != null && r !== null && (!base || base.h === '') ? remote : local;
 
   const was = base?.i || {};
+  const sign = (v: unknown) => entryHash(shape.sig ? shape.sig(v) : v);
   const here = new Map(shape.split(l).map((e) => [e.id, e.v]));
   const there = new Map(shape.split(r).map((e) => [e.id, e.v]));
   const out: Entry[] = [];
@@ -177,13 +216,14 @@ export function merge(key: string, base: Base | null, local: string | null, remo
     const a = here.get(id), b = there.get(id);
     if (!here.has(id) || !there.has(id)) {
       const v = here.has(id) ? a : b;
-      if (old === entryHash(v)) continue; // known before and untouched: the other side deleted it
+      if (old === sign(v)) continue; // known before and untouched: the other side deleted it
       out.push({ id, v });
       continue;
     }
-    const ha = entryHash(a), hb = entryHash(b);
+    const ha = sign(a), hb = sign(b);
     if (ha === hb || hb === old) out.push({ id, v: a });
     else if (ha === old) out.push({ id, v: b });
+    else if (shape.both) out.push({ id, v: shape.time!(a) >= shape.time!(b) ? shape.both(a, b) : shape.both(b, a) });
     else {
       const ta = shape.time ? shape.time(a) : 0, tb = shape.time ? shape.time(b) : 0;
       out.push({ id, v: ta !== tb ? (ta > tb ? a : b) : old === undefined && !shape.time ? b : a });

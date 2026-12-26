@@ -425,7 +425,7 @@
 
   /* ---------- views ---------- */
   function resumeBar(mode, max){
-    const rs = getRuns().filter(x=>worthSaving(x) && (!mode || x.mode===mode)).slice(0, max||3); if (!rs.length) return null;
+    const rs = getRuns().filter(x=>worthSaving(x) && (!mode || x.mode===mode)).filter((x,i,all)=>x.mode==='exam' || all.slice(0,i).filter(y=>y.mode!=='exam').length<(max||3)); if (!rs.length) return null;
     return h('div',{class:'resume-list'}, rs.map(saved=>{
       const s0 = saved.secs[Math.min(saved.si, saved.secs.length-1)];
       return h('div',{class:'resume'},

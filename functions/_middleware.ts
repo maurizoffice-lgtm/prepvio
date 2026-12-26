@@ -115,6 +115,7 @@ async function routeAdmin(ctx: Ctx, url: URL): Promise<Response | null> {
   const host = (ctx.env.ADMIN_HOST || 'admin.prepvio.de').toLowerCase();
   let path = url.pathname;
   try { path = decodeURIComponent(path); } catch { /* keep as sent */ }
+  path = path.replace(/\/{2,}/g, '/');
   if (url.hostname.toLowerCase() !== host) return isAdminPath(path) ? html('Not found', 404) : null;
   if (path === '/') return new Response(null, { status: 302, headers: { location: '/admin', 'cache-control': 'no-store' } });
   if (!isAdminPath(path) && !isAsset(path)) return html('Not found', 404);

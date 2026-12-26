@@ -4,7 +4,7 @@
 //   so progress follows the person to another device. The browser copy stays the working copy; if two
 //   devices changed the same key, both changes are merged entry by entry (src/merge.ts).
 // Without a configured server (no database yet) everything here stays hidden and the app works as before.
-import { type Base, baseOf, EMPTY, hash, merge, shrink } from './merge';
+import { type Base, baseOf, EMPTY, hash, merge, MERGED_KEYS, shrink } from './merge';
 import { dialogClosed, dialogOpened, trapFocus } from './dialog';
 
 export interface AccountUser {
@@ -113,10 +113,10 @@ function writeBases(x: Bases) {
   try { localStorage.setItem(BASE_KEY, JSON.stringify(x)); } catch { try { localStorage.removeItem(BASE_KEY); } catch { /* ignore */ } }
 }
 
-/** Writes progress without marking it as changed here. */
-function writeRaw(k: string, v: string | null) {
+/** Writes progress without marking it as changed here. False if the browser storage is full. */
+function writeRaw(k: string, v: string | null): boolean {
   applying = true;
-  try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch { /* storage full */ } finally { applying = false; }
+  try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); return true; } catch { return false; } finally { applying = false; }
 }
 
 // Every write to a synced key marks it for upload while this browser belongs to an account, also when
@@ -166,7 +166,8 @@ function resolve(k: string, remote: string | null, at: number) {
     next = merge(k, mine ? x.p[k] : x.b[k] || null, local, remote);
     if (next === remote) delete m.dirty[k];
   }
-  if (next !== local) writeRaw(k, next);
+  // Not stored: do not remember it as seen, or the missing entries would look deleted here later.
+  if (next !== local && !writeRaw(k, next)) return false;
   x.b[k] = baseOf(k, remote);
   delete x.p[k];
   m.ver[k] = at;
@@ -205,7 +206,7 @@ async function upload(keepalive: boolean): Promise<boolean> {
         if (v !== null && v.length > MAX_VALUE) {
           const short = shrink(k, v, MAX_VALUE);
           if (short === null) { tooBig.add(k); continue; }
-          writeRaw(k, short);
+          if (!writeRaw(k, short)) { tooBig.add(k); continue; }
           v = short;
         }
         if (size && size + (v?.length || 0) > MAX_REQUEST) break;
@@ -243,6 +244,8 @@ async function upload(keepalive: boolean): Promise<boolean> {
     }
     return !Object.keys(readMeta().dirty).length;
   } catch {
+    // The upload may have arrived although the answer did not: look at the account's state first.
+    pulled = false;
     schedulePush(RETRY_DELAY);
     return false;
   }
@@ -264,6 +267,12 @@ async function pull(full = false): Promise<boolean> {
       resolve(k, k in data.set ? data.set[k] : null, at);
     }
     const after = readMeta();
+    if (full) {
+      // What the account does not have yet is new as a whole once this device adds to it.
+      const x = readBases();
+      for (const k of MERGED_KEYS) if (after.ver[k] === undefined && !x.b[k] && !(k in data.set)) x.b[k] = EMPTY;
+      writeBases(x);
+    }
     after.since = data.now;
     writeMeta(after);
     pulled = true;
@@ -346,6 +355,7 @@ function notify() {
   });
 }
 
+let passesReady: Promise<unknown> = Promise.resolve();
 async function loadPasses() {
   if (!user) { passes = {}; return; }
   const { status, data } = await api<{ signedIn: boolean; toefl: Pass; ielts: Pass }>('/api/entitlements');
@@ -354,6 +364,7 @@ async function loadPasses() {
 
 /** Fetches the mock items the pass opens and leaves them for the content scripts (window.__PREPVIO_MOCKS). */
 async function loadMocks(exam: Exam): Promise<void> {
+  await passesReady;
   if (!user || !passes[exam]?.mocks) return;
   const { status, data } = await api<{ items: Record<string, unknown[]> }>(`/api/mocks?exam=${exam}`);
   if (status === 200) (window as any).__PREPVIO_MOCKS = data.items;
@@ -362,8 +373,7 @@ async function loadMocks(exam: Exam): Promise<void> {
 async function signedIn(u: AccountUser) {
   const other = readMeta().owner !== null && readMeta().owner !== u.id;
   user = u;
-  await adopt(u);
-  await loadPasses();
+  await Promise.all([adopt(u), loadPasses().catch(() => undefined)]);
   notify();
   document.getElementById('accNotice')?.remove();
   // The trainer reads storage when it starts; restart it so it shows the account's progress.
@@ -760,9 +770,11 @@ async function init(): Promise<void> {
     googleEnabled = !!data.google;
     if (available && data.user) {
       user = data.user;
+      // The passes do not wait for the sync, which can take long on a slow connection.
+      passesReady = loadPasses().catch(() => undefined);
       if (readMeta().owner !== user.id) await adopt(user);
       else await push();
-      await loadPasses();
+      await passesReady;
     }
   } catch { /* no answer: `available` says how far it got */ }
   notify();

@@ -21,7 +21,7 @@ const de1 = v => v==null ? '–' : (+v).toFixed(1).replace('.',',');   // 4.5 ->
 const plural = (n, one, many) => n+' '+(n===1 ? one : many);
 /* a double click must not hit the button that the next task puts in the same place */
 let RENDERED_AT = 0;
-const once = fn => e => { if (e && e.detail>1) return; if (e && e.detail===1 && Date.now()-RENDERED_AT<350) return; fn(e); };
+const once = fn => e => { if (e && e.detail && Date.now()-RENDERED_AT<400) return; fn(e); };
 const LETTERS = ['A','B','C','D','E'];
 function toast(msg){ const t=document.getElementById('toast'); t.textContent=msg; t.hidden=false; clearTimeout(toast._t); toast._t=setTimeout(()=>t.hidden=true, 3200); }
 const store = {
@@ -376,14 +376,14 @@ function dropRun(id){
   if (DB) DB.doc('runs/'+id).set({snap:null, savedAt:Date.now()}).catch(()=>{});
 }
 /* the same run open in two tabs: the tab that saved last owns it, the other one lets go */
-const TAB_ID = Math.random().toString(36).slice(2,10);
+const TAB_ID = Math.random().toString(36).slice(2,10); let SAVED_SIG = null;
 function takenOver(){
   if (!RUN || RUN.finished) return false;
   const s = store.get('runs', {})[RUN.id];
   if (s) return !!s.tab && s.tab!==TAB_ID && (s.savedAt||0) > (RUN.savedAt||0);
   return RUN.mode==='exam' && !!(store.get('results', {})[RUN.id]);
 }
-function yieldRun(){ RUN = null; goHome(true); toast('In einem anderen Tab geöffnet. Dort geht es weiter.'); }
+function yieldRun(){ RUN = null; goHome(true); toast('Auf einem anderen Gerät oder in einem anderen Tab fortgesetzt. Mit „Fortsetzen“ machst du hier weiter.'); }
 /* only what holds work is worth keeping: a started mock test or a training run with at least one answer */
 function worthSaving(run){ return Object.values(run.resp||{}).some(hasContent) || (run.mode==='exam' && Object.keys(run.seen||{}).length>0); }
 function syncRunSnap(snap, force){
@@ -395,7 +395,9 @@ function saveRun(force){
   if (takenOver()){ yieldRun(); return false; }
   autosaveWriting(force===true);
   if (!worthSaving(RUN)) return false;
-  RUN.savedAt = Date.now(); RUN.tab = TAB_ID;
+  /* a new time only when something was answered: an idle page must not look newer than the device in use */
+  const sig = JSON.stringify([RUN.id, RUN.si, RUN.ui, RUN.resp, !!RUN.showIntro]);
+  if (sig!==SAVED_SIG || !RUN.savedAt){ SAVED_SIG = sig; RUN.savedAt = Date.now(); RUN.tab = TAB_ID; }
   const left = c => Math.max(0,(c.end-Date.now())/1000);
   const snap = Object.assign({}, RUN, {secLeft: CLOCK.section && !CLOCK.section.fired ? left(CLOCK.section) : null, unitLeft: CLOCK.unit ? (CLOCK.unit.fired ? 0 : left(CLOCK.unit)) : null});
   const m = store.get('runs', {});
@@ -433,6 +435,7 @@ function resumeRun(id){
   const res = RUN.resp[ukey(RUN.si,RUN.ui)];
   /* interrupted in the middle of a recording: it may start again, but only once */
   if (res && res.played && !res.audioDone){ if (res.replayed) res.audioDone = true; else { res.replayed = true; res.played = false; } }
+  SAVED_SIG = null;   // this page owns the run from now on
   renderUnit(); window.scrollTo(0,0); saveRun(true);
 }
 function nextSection(){
@@ -475,7 +478,7 @@ function renderLockedResult(r){
     hist.overall!=null ? h('div',{class:'bandtile overall'}, h('span',{class:'eyebrow', style:'color:inherit'},'Gesamt'), h('span',{class:'v'}, de1(hist.overall)), h('span',{class:'small muted'}, CEFR(hist.overall)+' · ≈ '+CONC[hist.overall]+' (0–120)')) : null);
   APP.append(h('div',{class:'stack results-view'}, h('div',null, h('div',{class:'eyebrow'},'Auswertung · Schätzung'), h('h1',null,r.title), h('p',{class:'muted'}, new Date(r.finished).toLocaleString('de-DE',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'}))), tiles,
     h('div',{class:'directions'}, 'Dieser Probetest ist gerade nicht in deinem Pass. Deine Bänder bleiben gespeichert. Aufgaben, Lösungen und Bewertungen siehst du wieder, sobald ein Pass den Test öffnet.'),
-    h('div',null, h('button',{class:'btn primary', onclick:()=>goHome(true)},'Zur Startseite'))));
+    h('div',null, h('button',{class:'btn primary', onclick:()=>goHome(true)},'Zum Hauptmenü'))));
 }
 function finishRun(){
   if (takenOver()) return yieldRun();
@@ -498,14 +501,14 @@ function renderBar(){
     const exit = h('button',{class:'btn small ghost', onclick:()=>{
       exit.replaceWith(h('span',{class:'row small'}, 'Beenden und auswerten?',
         h('button',{class:'btn small', onclick:e=>{ if (e.detail<2) finishRun(); }},'Ja'),
-        h('button',{class:'btn small ghost', onclick:()=>renderBar()},'Nein')));
+        h('button',{class:'btn small ghost', onclick:e=>{ if (e.detail<2) renderBar(); }},'Nein')));
     }}, 'Beenden');
     BAR.append(h('button',{class:'btn small', onclick:()=>{ const ok = saveRun(true); if (VIEW!=='run') return; goHome(true); if (ok) toast(RUN_SAVED_MSG); }, title:'Zurück zum Hauptmenü, dein Stand bleibt gespeichert'}, '← Hauptmenü'));
     BAR.append(exit);
     PBAR.hidden=false; PBAR.firstElementChild.style.width = (100*doneUnits()/totalUnits())+'%';
   } else {
     BAR.append(h('span',{class:'spacer'}));
-    if (VIEW!=='home') BAR.append(h('button',{class:'btn small ghost', onclick:()=>goHome(true)},'Startseite'));
+    if (VIEW!=='home') BAR.append(h('button',{class:'btn small ghost', onclick:()=>goHome(true)},'Hauptmenü'));
     PBAR.hidden=true;
   }
   tick();
@@ -684,7 +687,7 @@ function settingsPanel(){
     h('div',{class:'stack-s'},
       st(!!eng, 'Sprachausgabe', eng==='claude'?'Claude-Stimmen (vier Stimmen)': eng==='browser'?'Browser-Stimmen':'Transkripte werden stattdessen angezeigt'),
       st(!!DICT, 'Spracheingabe für Speaking', DICT?'Dein Mikrofon wird mitgeschrieben und automatisch ausgewertet':'Ohne Mikrofon: laut sprechen und optional tippen'),
-      st(!!SAMPLE && !AI_OFF, 'KI-Bewertung', SAMPLE?'Writing und Interview mit Feedback auf der 0–5-Skala':'Selbsteinschätzung nach Raster')),
+      st(!!SAMPLE && !AI_OFF, 'KI-Bewertung', SAMPLE?'Writing und Interview mit Feedback auf der 0–5-Skala, im Pass und im Probetest-Paket enthalten':'Selbsteinschätzung nach Raster')),
     h('div',{class:'settings'}, h('label',{for:'audioSel'},'Audioquelle'), sel, h('label',{for:'rateSel'},'Tempo'), rate, testBtn),
     CAPS_READY ? null : h('p',{class:'small muted'},'Funktionen werden geladen …'),
     h('p',{class:'small muted'},'Im echten Test siehst du bei Speaking einen Interviewer im Video und hörst verschiedene Akzente. Hier ersetzen animierte Sprecherkarten das Video, die Stimmen kommen aus der Sprachausgabe.'));
@@ -918,6 +921,12 @@ function revealQs(el){
   const q = el.querySelector('.q') || el; const foot = document.querySelector('.foot'); const b = q.getBoundingClientRect();
   if (b.bottom > window.innerHeight - (foot ? foot.offsetHeight+24 : 24)){ const bar = document.querySelector('.bar'); window.scrollTo(0, Math.max(0, window.scrollY + b.top - (bar ? bar.offsetHeight : 0) - 10)); }
 }
+/* scrolls just far enough that `el` (the recorder) is not covered by the sticky footer */
+function revealEl(el){
+  if (!el.isConnected || !el.getBoundingClientRect) return; const foot = document.querySelector('.foot');
+  const over = el.getBoundingClientRect().bottom - (window.innerHeight - (foot ? foot.offsetHeight : 0) - 70);
+  if (over>0) window.scrollBy(0, over);
+}
 function listeningUnit(ctx, lines, qs, label, sub){
   const {resp, reveal, mode} = ctx;
   const qWrap = h('div',{hidden: !(resp.audioDone || reveal) || null});
@@ -1090,7 +1099,7 @@ RENDER.repeat = (ctx) => {
   out.append(h('div',{class:'panel scene'}, h('div',{svg:sceneSvg(item.id)}), h('div',{class:'stack-s'}, h('div',{class:'eyebrow'},'Szenario'), h('h3',null,item.scene), h('p',{class:'muted'}, item.desc))));
   const stage = h('div',{class:'panel stack'}); out.append(stage);
   function draw(){
-    stage.replaceChildren();
+    stage.replaceChildren(); RENDERED_AT = Date.now();
     if (resp.step>=total){
       const vals = resp.sc.filter(x=>x!=null); const avg = vals.length? vals.reduce((a,b)=>a+b,0)/vals.length : 0;
       stage.append(h('h3',null,'Alle Sätze bearbeitet'), h('p',{class:'muted'}, mode==='train' ? (vals.length? `Durchschnitt ${de1(avg)} von 5.` : 'Keine Mitschrift, daher keine automatische Bewertung.') : 'Weiter zum nächsten Teil.'));
@@ -1104,10 +1113,10 @@ RENDER.repeat = (ctx) => {
     stage.append(sc.card);
     const area = h('div',{class:'stack-s'}); stage.append(area);
     const tok = TOKEN;
-    const listen = h('button',{class:'btn primary', onclick:()=>{
+    const listen = h('button',{class:'btn primary', onclick:once(()=>{
       listen.disabled=true; stopDict(); sc.set('speaking',0); sc.status.textContent='Hör genau zu …';
       play([{text:sen, voice:item.v}]).then(()=>{ if (alive(tok)) after(); }).catch(e=>{ if (!alive(tok)) return; sc.status.textContent='Audio nicht möglich'; area.prepend(h('div',{class:'directions'}, 'Lies den Satz einmal, dann sprich ihn auswendig nach: ', h('b',null,sen))); setTimeout(()=>{ const b=area.querySelector('.directions b'); if(b) b.textContent='(ausgeblendet)'; }, 4000); after(); });
-    }}, h('span',{svg:IC.play}), 'Satz anhören');
+    })}, h('span',{svg:IC.play}), 'Satz anhören');
     function after(){
       sc.set('idle'); sc.status.textContent='Jetzt nachsprechen ('+secs+' s)'; listen.hidden=true;
       area.append(micRecorder({seconds:secs, hint:'Mikrofon antippen und den Satz genau wiederholen.', onDone:(text, m, typed)=>{
@@ -1119,6 +1128,7 @@ RENDER.repeat = (ctx) => {
           area.append(h('div',null,h('button',{class:'btn primary', onclick:()=>{ resp.step++; draw(); }}, i<total-1?'Nächster Satz':'Abschließen')));
         } else { resp.step++; draw(); }
       }}));
+      revealEl(area);
     }
     function selfRate(k){
       resp.self ||= [];
@@ -1180,7 +1190,7 @@ RENDER.interview = (ctx) => {
     const lines = []; if (withIntro) lines.push({text:item.intro, voice:item.v}); lines.push({text:item.qs[resp.step], voice:item.v});
     sc.set('speaking',0); sc.status.textContent='Spricht …';
     const tok = TOKEN; stage.querySelectorAll('.mic').forEach(m=>m.disabled=true);
-    play(lines).then(()=>{ if (!alive(tok)) return; sc.set('idle'); sc.status.textContent='Du bist dran'; stage.querySelectorAll('.mic').forEach(m=>m.disabled=false); })
+    play(lines).then(()=>{ if (!alive(tok)) return; sc.set('idle'); sc.status.textContent='Du bist dran'; stage.querySelectorAll('.mic').forEach(m=>m.disabled=false); revealEl(stage); })
       .catch(()=>{ if (!alive(tok)) return; sc.set('idle'); sc.status.textContent='Audio nicht möglich, Frage steht als Text da'; const q=stage.querySelector('p[hidden]'); if(q) q.hidden=false; stage.querySelectorAll('.mic').forEach(m=>m.disabled=false); });
   }
   ctx.afterMount = () => { const nb=document.getElementById('nextBtn'); if (nb && resp.step<item.qs.length) nb.disabled=true;
@@ -1692,7 +1702,7 @@ function renderResults(){
     s.units.forEach((u,ui)=>body.append(reviewUnit(u, RUN.resp[ukey(si,ui)]||{})));
     det.append(body); wrap.append(det);
   });
-  wrap.append(h('div',{class:'row', style:'margin-top:12px'}, h('button',{class:'btn primary', onclick:()=>goHome(true)},'Zur Startseite'), weakest(res)));
+  wrap.append(h('div',{class:'row', style:'margin-top:12px'}, h('button',{class:'btn primary', onclick:()=>goHome(true)},'Zum Hauptmenü'), weakest(res)));
   APP.append(wrap);
 }
 /* briefing: which question types cost the most points in this test */
@@ -1714,7 +1724,7 @@ function weakest(res){
   const stats={};
   RUN.secs.forEach((s,si)=>sectionReached(RUN,si) && s.units.forEach((u,ui)=>{ if (['email','disc','interview','repeat'].includes(u.type)) return; const sc=objScore(u,RUN.resp[ukey(si,ui)]||{}); stats[u.type]=stats[u.type]||{c:0,t:0}; stats[u.type].c+=sc.c; stats[u.type].t+=sc.t; }));
   const arr = Object.entries(stats).filter(([,v])=>v.t).sort((a,b)=>a[1].c/a[1].t-b[1].c/b[1].t);
-  if (!arr.length) return null; const [t,v]=arr[0];
+  if (!arr.length || arr[0][1].c===arr[0][1].t) return null; const [t,v]=arr[0];
   return h('button',{class:'btn', onclick:()=>startRun(buildTrain(t))}, 'Schwächsten Typ trainieren: '+TYPES[t].name+' ('+Math.round(v.c/v.t*100)+' %)');
 }
 function reviewUnit(u, r){
@@ -1738,7 +1748,7 @@ function renderTrainResults(res){
   if (!RUN.trainType){
     const wrap = h('div',{class:'stack narrow', style:'margin:0 auto'}, h('div',{class:'eyebrow'},'Training beendet'), h('h1',null, RUN.title));
     let c=0,t=0; for (const k in res.sec){ c+=res.sec[k].c; t+=res.sec[k].t; }
-    if (t) wrap.append(h('div',{class:'panel'}, h('div',{style:'font-family:var(--f-display);font-size:40px;font-weight:700'}, `${c} / ${t}`), h('p',{class:'muted'}, 'Richtig gelöste Aufgaben verschwinden aus dem Fehlerheft. Noch offen: '+store.get('mistakes',[]).length+'.')));
+    if (t) wrap.append(h('div',{class:'panel'}, h('div',{style:'font-family:var(--f-display);font-size:40px;font-weight:700'}, `${c} / ${t}`), h('p',{class:'muted'}, /Fehler/.test(RUN.title) ? 'Richtig gelöste Aufgaben verschwinden aus dem Fehlerheft. Noch offen: '+store.get('mistakes',[]).length+'.' : 'Gezählt sind die Aufgaben, bei denen du „Antwort prüfen“ geklickt hast.')));
     RUN.secs.forEach((sec,si)=>sec.units.forEach((u,ui)=>{ if (!['email','disc','interview'].includes(u.type)) return; const r=RUN.resp[ukey(si,ui)]; if(!r) return;
       const has = u.type==='interview' ? (r.tx||[]).some(Boolean) : wordCount(r.text)>0; if (!has) return;
       const it=byId(u.type,u.id);
@@ -1746,7 +1756,7 @@ function renderTrainResults(res){
         u.type==='interview' ? h('div',{class:'stack-s'}, it.qs.map((q,i)=>h('div',{class:'small'}, h('b',null,q), h('div',null,(r.tx||[])[i]||'')))) : h('div',{class:'transcript', style:'white-space:pre-wrap'}, r.text),
         scoringBlock(u.type, u, r, ()=>{})));
     }));
-    wrap.append(h('div',{class:'row'}, h('button',{class:'btn primary', onclick:()=>goHome(true)},'Startseite')));
+    wrap.append(h('div',{class:'row'}, h('button',{class:'btn primary', onclick:()=>goHome(true)},'Hauptmenü')));
     APP.append(wrap); return;
   }
   RENDERED_AT = Date.now();
@@ -1767,7 +1777,7 @@ function renderTrainResults(res){
     if (!any) wrap.append(h('p',{class:'muted'},'Keine Antworten aufgenommen.'));
   }
   if (t==='repeat'){ RUN.secs[0].units.forEach((u,ui)=>{ const r=RUN.resp[ukey(0,ui)]; if(r && r.sc && r.sc.length) wrap.append(h('div',{class:'panel stack-s'}, h('h3',null, byId('repeat',u.id).scene), repeatReview(byId('repeat',u.id), r))); }); }
-  wrap.append(h('div',{class:'row'}, h('button',{class:'btn primary', onclick:once(()=>startRun(buildTrain(t, RUN.secs[0].units.map(u=>u.id))))},'Nochmal'), h('button',{class:'btn', onclick:()=>goHome(true)},'Startseite')));
+  wrap.append(h('div',{class:'row'}, h('button',{class:'btn primary', onclick:once(()=>startRun(buildTrain(t, RUN.secs[0].units.map(u=>u.id))))},'Nochmal'), h('button',{class:'btn', onclick:()=>goHome(true)},'Hauptmenü')));
   APP.append(wrap);
 }
 function saveHistory(res, run){
@@ -1928,7 +1938,7 @@ function progressPanel(){
       CLAUDE_FOCUS.summary? h('p',{style:'white-space:pre-line'}, String(CLAUDE_FOCUS.summary)) : null,
       CLAUDE_FOCUS.focus? h('p',{class:'small muted'}, 'Fließt in „Gezielt trainieren“ ein: '+String(CLAUDE_FOCUS.focus)) : null));
   }
-  if (exams.length){ wrap.append(h('div',{class:'panel stack-s'}, h('b',null,'Probetest-Ergebnisse'), h('div',{class:'row'}, exams.slice(-8).map(x=>h('span',{class:'pill', title:x.title}, new Date(x.date).toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit'})+': Band '+de1(x.overall)))))); }
+  if (exams.length){ wrap.append(h('div',{class:'panel stack-s'}, h('b',null,'Probetest-Ergebnisse'), h('div',{class:'row'}, exams.filter(x=>['reading','listening','writing','speaking'].every(k=>(x.bands||x.b||{})[k]!=null)).slice(-8).map(x=>h('span',{class:'pill', title:x.title}, new Date(x.date).toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit'})+': Band '+de1(x.overall)))))); }
   if (!log.length){ wrap.append(h('div',{class:'panel'}, h('p',{class:'muted'},'Für Lesen, Hören und Build a Sentence sind in diesem Browser noch keine ausgewerteten Antworten gespeichert. Gezählt werden Aufgaben, bei denen du im Training „Antwort prüfen“ geklickt oder einen Probetestteil abgeschlossen hast. Ab jetzt wird jede Antwort gespeichert und zusätzlich gesichert, sodass dein Stand auch auf anderen Geräten wieder auftaucht.'))); }
   if (log.length){
   // overall trend

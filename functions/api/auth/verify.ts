@@ -33,7 +33,7 @@ async function open(env: AppEnv, request: Request, token: string) {
  *  confirming proves theirs by typing it, so a stranger's password never becomes active. */
 function page(token: string, email: string, askPassword: boolean, msg = '') {
   return htmlResponse(cardPage('E-Mail bestätigen', `<p>Mit einem Klick ist dein Prepvio-Konto für <b>${esc(email)}</b> bereit.${askPassword ? ' Diese Adresse wurde mehrmals registriert. Gib zur Sicherheit das Passwort ein, das du gewählt hast.' : ''}</p>
-<form method="post" action="/api/auth/verify"><input type="hidden" name="t" value="${esc(token)}">
+<form method="post" action="/api/auth/verify" onsubmit="this.querySelector('button').disabled=true"><input type="hidden" name="t" value="${esc(token)}">
 ${askPassword ? '<label for="pw">Dein Passwort</label><input id="pw" name="password" type="password" autocomplete="current-password" required autofocus>' : ''}
 <button type="submit">E-Mail bestätigen</button></form>`, msg, true), msg ? 401 : 200);
 }
@@ -52,7 +52,8 @@ export const onRequestPost = handle(async ({ request, env }) => {
   if (o.stop) return o.stop;
   let hash = o.row.password_hash || o.user.password_hash;
   if (o.hashes.length > 1) {
-    await limit(env.DB, `verify:${o.user.id}`, 10, 3_600_000);
+    const free = await limit(env.DB, `verify:${o.user.id}`, 10, 3_600_000).then(() => true, () => false);
+    if (!free) return page(token, o.user.email, true, 'Zu viele Versuche. Warte eine Stunde oder lege auf der Startseite unter „Passwort vergessen“ ein neues Passwort fest.');
     const pw = String(form?.get('password') ?? '').slice(0, 200);
     hash = null;
     for (const h of o.hashes) if (await verifyPassword(pw, h)) hash = h;

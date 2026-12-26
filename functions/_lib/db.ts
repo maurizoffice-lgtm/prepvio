@@ -118,7 +118,14 @@ async function run(db: D1Database): Promise<void> {
   while (v < MIGRATIONS.length) {
     const stmts = MIGRATIONS[v].map((sql) => db.prepare(sql));
     stmts.push(db.prepare('INSERT INTO schema_version (version) VALUES (?)').bind(v + 1));
-    await db.batch(stmts);
+    try {
+      await db.batch(stmts);
+    } catch (e) {
+      // Another worker may have run the same step at the same moment.
+      const again = await db.prepare('SELECT MAX(version) AS v FROM schema_version').first<{ v: number | null }>();
+      if ((again?.v ?? 0) <= v) throw e;
+      v = again!.v! - 1;
+    }
     v++;
   }
 }

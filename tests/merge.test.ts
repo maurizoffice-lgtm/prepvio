@@ -26,7 +26,27 @@ describe('merging progress of two devices', () => {
   it('does not bring back a finished run, but keeps the other device\'s run', () => {
     const run = (id: string, savedAt: number) => ({ [id]: { id, savedAt, secs: [] } });
     expect(Object.keys(m('toefl.runs', run('a', 1), {}, { ...run('a', 1), ...run('b', 2) }))).toEqual(['b']);
-    expect(m('toefl.runs', run('a', 1), run('a', 5), run('a', 9)).a.savedAt).toBe(9);
+    expect(m('toefl.runs', run('a', 1), run('a', 5), run('a', 9)).a.savedAt).toBe(10);
+  });
+
+  it('an idle device never replaces answers given on the other one', () => {
+    const r = (savedAt: number, ans: unknown, secLeft: number) => ({ a: { id: 'a', savedAt, tab: 't' + savedAt, secLeft, resp: { '0:0': { vals: ans } } } });
+    // only the clock ran here
+    expect(m('toefl.runs', r(1, ['x', ''], 99), r(1, ['x', ''], 50), r(7, ['x', 'y'], 80))).toEqual(r(7, ['x', 'y'], 80));
+    // finished on the other device, only the clock ran here
+    expect(m('toefl.runs', r(1, ['x'], 99), r(1, ['x'], 50), {})).toEqual({});
+    // both went on: all answers stay and open pages let go
+    const both = m('toefl.runs', r(1, ['', '', ''], 99), r(5, ['a', '', 'c'], 50), r(4, ['b', 'b', ''], 60)).a;
+    expect(both.resp['0:0'].vals).toEqual(['a', 'b', 'c']);
+    expect(both).toMatchObject({ savedAt: 6, tab: 'sync' });
+    const q = (savedAt: number, resp: unknown) => ({ rid: 'r', savedAt, tab: 'x', resp });
+    expect(m('ielts.run', q(1, {}), q(1, {}), q(3, { w: { text: 'essay' } })).resp.w.text).toBe('essay');
+    expect(m('ielts.run', q(1, {}), q(4, { a: { k: 1 } }), q(3, { a: { l: 2 } })).resp.a).toEqual({ k: 1, l: 2 });
+  });
+
+  it('counts only what came after a reset on the other device', () => {
+    expect(m('toefl.stats', { cw: { c: 10, t: 15 } }, { cw: { c: 11, t: 16 } }, {})).toEqual({ cw: { c: 1, t: 1 } });
+    expect(JSON.parse(merge('toefl.stats', EMPTY, J({ cw: { c: 5, t: 5 } }), J({ cw: { c: 5, t: 5, x: 1 } }))!).cw.t).toBe(10);
   });
 
   it('merges lists by id, in order of time and capped', () => {
@@ -72,10 +92,10 @@ describe('merging progress of two devices', () => {
   });
 
   it('unknown keys: the side that changed wins', () => {
-    const b = baseOf('ielts.run', '1');
-    expect(merge('ielts.run', b, '1', '2')).toBe('2');
-    expect(merge('ielts.run', b, '3', '1')).toBe('3');
-    expect(merge('ielts.run', b, '3', '2')).toBe('3');
+    const b = baseOf('toefl.other', '1');
+    expect(merge('toefl.other', b, '1', '2')).toBe('2');
+    expect(merge('toefl.other', b, '3', '1')).toBe('3');
+    expect(merge('toefl.other', b, '3', '2')).toBe('3');
   });
 
   it('a reset on this device stays a reset; a reset elsewhere keeps newer work', () => {

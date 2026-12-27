@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeD1 } from './helpers/d1';
 import { resetMigrationState, migrate } from '../functions/_lib/db';
 import { onRequestPost as register } from '../functions/api/auth/register';
-import { onRequestGet as verify } from '../functions/api/auth/verify';
+import { confirm } from './helpers/confirm';
 import { onRequestPost as voucher } from '../functions/api/voucher';
 import { onRequestPost as sync } from '../functions/api/sync';
 import { onRequestGet as adminOverview, practiceSummary } from '../functions/api/admin/overview';
@@ -47,7 +47,7 @@ const cookieOf = (r: Response) => (r.headers.get('set-cookie') || '').split(';')
 async function signUp(email: string) {
   await call(register, ctx('/api/auth/register', { email, password: 'correct horse battery', adult: true }));
   const token = decodeURIComponent(mails[mails.length - 1].match(/verify\?t=(\S+)/)![1]);
-  return cookieOf(await call(verify, ctx('/api/auth/verify?t=' + encodeURIComponent(token))));
+  return cookieOf(await confirm(env, token));
 }
 
 beforeEach(async () => {
@@ -72,6 +72,7 @@ describe('back office', () => {
     const code = async (t?: string) => ((await (await call(adminOverview, adminCtx(t))).json()) as any).code;
     expect(await code()).toBe('access_missing');
     expect(await code('a.b.c')).toBe('access_invalid');
+    expect(await code('%%%.b.c')).toBe('access_invalid');
     expect(await code(await jwt({ ...good(), aud: ['other'] }))).toBe('access_invalid');
     expect(await code(await jwt({ ...good(), iss: 'https://evil.cloudflareaccess.com' }))).toBe('access_invalid');
     expect(await code(await jwt({ ...good(), exp: Math.floor(Date.now() / 1000) - 10 }))).toBe('access_invalid');
@@ -109,12 +110,19 @@ describe('back office', () => {
     };
     expect((await run('https://prepvio.de/admin')).status).toBe(404);
     expect((await run('https://prepvio.pages.dev/api/admin/overview')).status).toBe(404);
+    expect((await run('https://prepvio.de/%61dmin')).status).toBe(404);
+    expect((await run('https://prepvio.de/api/%61dmin/overview')).status).toBe(404);
     expect(await (await run('https://prepvio.de/')).text()).toBe('page');
     expect((await run('https://admin.prepvio.de/')).headers.get('location')).toBe('/admin');
     expect(await (await run('https://admin.prepvio.de/admin')).text()).toBe('page');
     expect(await (await run('https://admin.prepvio.de/assets/x.js')).text()).toBe('page');
     expect((await run('https://admin.prepvio.de/konto')).status).toBe(404);
     expect((await run('https://admin.prepvio.de/api/sync')).status).toBe(404);
+  });
+
+  it('counts whole mock tests only', () => {
+    const four = { r: 5, l: 5, w: 4, s: 4 };
+    expect(practiceSummary([{ k: 'toefl.history', v: JSON.stringify([{ overall: 4.5, bands: four }, { overall: 6, bands: { r: 6 } }]) }]).toefl).toEqual({ tasks: 0, mocks: 1, lastBand: 4.5 });
   });
 
   it('summarises practice without reading answers', () => {

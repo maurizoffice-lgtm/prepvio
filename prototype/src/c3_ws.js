@@ -3,7 +3,7 @@
 POOL.bas = [
  {id:"bs1", ctx:"Did you enjoy the workshop yesterday?", pre:"Yes,", ans:["the speaker","explained","the methods","remarkably clearly"], post:".", extra:"clear"},
  {id:"bs2", ctx:"Where should I put these boxes?", pre:"", ans:["Could you","leave them","next to","the door"], post:"?", extra:"it"},
- {id:"bs3", ctx:"Why was the meeting cancelled?", pre:"", ans:["The manager","had to","travel","unexpectedly"], post:".", extra:"travelled"},
+ {id:"bs3", ctx:"Why was the meeting canceled?", pre:"", ans:["The manager","had to","travel","unexpectedly"], post:".", extra:"traveled"},
  {id:"bs4", ctx:"Have you chosen your thesis topic yet?", pre:"I'm still", ans:["not sure","which","of the two topics","to choose"], post:".", extra:"choosing"},
  {id:"bs5", ctx:"What did the professor ask you?", pre:"She asked", ans:["me","whether","I had","read the article"], post:".", extra:"did"},
  {id:"bs6", ctx:"Why are you taking the train today?", pre:"", ans:["My car","is being","repaired","at the garage"], post:".", extra:"repairing"},

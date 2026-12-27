@@ -48,7 +48,10 @@ describe('site lock', () => {
 
   it('never redirects to another site', async () => {
     expect((await login('geheim123', 'https://evil.example')).headers.get('location')).toBe('/');
-    expect((await login('geheim123', '//evil.example')).headers.get('location')).toBe('/');
+    for (const n of ['//evil.example', '/\\evil.example', '/%09/evil.example', '/\t/evil.example', '/./\n/evil.example']) {
+      const to = (await login('geheim123', n)).headers.get('location')!;
+      expect(new URL(to, 'https://prepvio.de').origin).toBe('https://prepvio.de');
+    }
   });
 
   it('still accepts the password via Basic auth', async () => {
@@ -59,6 +62,7 @@ describe('site lock', () => {
   it('keeps the e-mail confirmation link and the health check open, answers the API with JSON', async () => {
     expect(await (await run(ENV, { path: '/api/auth/verify?t=x' })).text()).toBe('site');
     expect(await (await run(ENV, { path: '/api/health' })).text()).toBe('site');
+    expect((await run(ENV, { path: '/api/auth/verify-x' })).status).toBe(401);
     const api = await run(ENV, { path: '/api/auth/me' });
     expect(api.status).toBe(401);
     expect(await api.json()).toEqual({ ok: false, code: 'locked' });
@@ -66,6 +70,7 @@ describe('site lock', () => {
 
   it('shows a hint when the confirmation link lands on the password page', async () => {
     expect(await (await run(ENV, { path: '/?konto=bestaetigt' })).text()).toContain('E-Mail ist bestätigt');
+    expect(await (await run(ENV, { path: '/?konto=schon-bestaetigt' })).text()).toContain('schon bestätigt');
   });
 
   it('is open on launch day', async () => {

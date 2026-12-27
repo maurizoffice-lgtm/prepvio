@@ -61,3 +61,33 @@ describe('IELTS content', () => {
     }
   });
 });
+
+// The answer check lives inside the browser script; run exactly that part of the source.
+function answerCheck() {
+  const src = readFileSync('public/ielts/ielts-app.js', 'utf8');
+  const part = src.slice(src.indexOf('const norm ='), src.indexOf('function isRight('));
+  return vm.runInNewContext(`(() => { ${part}; return gapCheck; })()`) as (g: any, q: any, v: string) => { ok: boolean; over?: boolean; empty?: boolean };
+}
+describe('IELTS gap answers', () => {
+  const check = answerCheck();
+  it('accepts every answer the key lists, also in other spellings', () => {
+    for (const items of Object.values(POOL)) for (const it of items) for (const g of it.groups || []) if (g.k === 'gap') for (const q of g.qs) for (const a of q.acc) {
+      for (const v of [a, a.toUpperCase(), ` ${a} `, a.replace(/-/g, ' '), a.replace(/^£/, ''), `${a}.`]) expect(check(g, q, v).ok, `${it.id}: "${v}"`).toBe(true);
+    }
+  });
+  it('treats currency signs, thousands separators and times as spelling variants', () => {
+    const q = (acc: string[], text = 'Cost: ___') => ({ q: text, acc });
+    expect(check({ limit: 1 }, q(['28'], '£___'), '£28').ok).toBe(true);
+    expect(check({ limit: 1 }, q(['1,200']), '1200').ok).toBe(true);
+    expect(check({ limit: 1 }, q(['9:30']), '9.30').ok).toBe(true);
+    expect(check({ limit: 1 }, q(['6.5']), '65').ok).toBe(false);
+    expect(check({ limit: 1 }, q(['07723418905']), '07723 418 905').ok).toBe(true);
+    expect(check({ limit: 1 }, q(['twenty-eight']), 'twenty eight').ok).toBe(true);
+  });
+  it('rejects wrong, empty and too long answers', () => {
+    const q = { q: '___', acc: ['library'] };
+    expect(check({ limit: 1 }, q, 'librari').ok).toBe(false);
+    expect(check({ limit: 1 }, q, '  ')).toMatchObject({ ok: false, empty: true });
+    expect(check({ limit: 1 }, q, 'the library')).toMatchObject({ ok: false, over: true });
+  });
+});

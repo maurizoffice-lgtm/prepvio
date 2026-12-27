@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeD1 } from './helpers/d1';
 import { resetMigrationState, migrate } from '../functions/_lib/db';
 import { onRequestPost as register } from '../functions/api/auth/register';
-import { onRequestGet as verify } from '../functions/api/auth/verify';
+import { confirm } from './helpers/confirm';
 import { onRequestPost as login } from '../functions/api/auth/login';
 import { onRequestPost as voucher } from '../functions/api/voucher';
 import { onRequestGet as overview, deviceName } from '../functions/api/account/overview';
@@ -32,7 +32,7 @@ const PW = 'correct horse battery';
 async function signUp() {
   await call(register, ctx('/api/auth/register', { email: 'anna@example.com', password: PW, adult: true }));
   const token = decodeURIComponent(mails[mails.length - 1].match(/verify\?t=(\S+)/)![1]);
-  return cookieOf(await call(verify, ctx('/api/auth/verify?t=' + encodeURIComponent(token))));
+  return cookieOf(await confirm(env, token));
 }
 const get = async (fn: any, c: string) => (await (await call(fn, ctx('/api/account/overview', undefined, c))).json()) as any;
 
@@ -95,12 +95,15 @@ describe('account page API', () => {
 
   it('exports all stored data as a download', async () => {
     const c = await signUp();
+    await call(voucher, ctx('/api/voucher', { code: 'TPLUS' }, c));
     const r = await call(exportData, ctx('/api/account/export', undefined, c));
     expect(r.headers.get('content-disposition')).toContain('prepvio-daten.json');
     const d = (await r.json()) as any;
     expect(d.account.email).toBe('anna@example.com');
     expect(JSON.stringify(d)).not.toContain('password_hash');
     expect(d).toHaveProperty('progress');
+    expect(d.purchases[0]).toMatchObject({ code: 'TPLUS', product: 'plus' });
+    expect(d.mails[0]).toMatchObject({ to_addr: 'anna@example.com', kind: 'Bestätigung' });
   });
 
   it('names devices', () => {

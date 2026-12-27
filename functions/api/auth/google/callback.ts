@@ -54,6 +54,7 @@ export async function userForGoogle(env: AppEnv, sub: string, rawEmail: string, 
     )
       .bind(sub, byMail.id)
       .run();
+    await env.DB.prepare("UPDATE email_tokens SET used_at = ?, password_hash = NULL WHERE user_id = ? AND kind = 'verify'").bind(now(), byMail.id).run();
     return byMail.id;
   }
   if (!adult) return null;

@@ -6,6 +6,7 @@ import './landing.css';
 import './account.css';
 import './konto.css';
 import { account } from './account';
+import { leaveAppOnHomeLinks } from './home-links';
 
 document.documentElement.dataset.theme = 'light';
 const root = document.getElementById('konto')!;
@@ -28,6 +29,8 @@ const ERR: Record<string, string> = {
   bad_credentials: 'Das aktuelle Passwort stimmt nicht.',
   password_too_short: 'Das neue Passwort braucht mindestens 10 Zeichen.',
   password_too_long: 'Das Passwort ist zu lang.',
+  needs_pass: 'Eine Verlängerung geht nur, wenn du für diesen Test schon einen Pass hast oder hattest.',
+  not_signed_in: 'Du bist nicht mehr angemeldet. Lade die Seite neu und melde dich an.',
   rate_limited: 'Zu viele Versuche. Bitte warte ein paar Minuten.',
   voucher_invalid: 'Diesen Gutscheincode gibt es nicht.',
   voucher_used: 'Diesen Gutschein hast du schon eingelöst.',
@@ -69,6 +72,7 @@ function goApp(exam?: Exam) {
   location.href = '/';
 }
 document.querySelectorAll('[data-go-app]').forEach((b) => b.addEventListener('click', () => goApp()));
+leaveAppOnHomeLinks();
 
 /** A titled card; `id` lets the side menu jump to it. */
 function card(id: string, title: string, sub: string, ...body: (Node | null)[]) {
@@ -77,7 +81,11 @@ function card(id: string, title: string, sub: string, ...body: (Node | null)[]) 
 function msgLine() { const m = el('p', { class: 'kt-msg', role: 'alert' }); m.hidden = true; return m; }
 function show(m: HTMLElement, text: string, ok = false) { m.textContent = text; m.classList.toggle('ok', ok); m.hidden = false; }
 function button(label: string, cls = 'lp-btn lp-btn-dark') { return el('button', { class: cls, type: 'button' }, label) as HTMLButtonElement; }
-async function busy(b: HTMLButtonElement, fn: () => Promise<void>) { b.disabled = true; try { await fn(); } finally { b.disabled = false; } }
+const OFFLINE = 'Keine Verbindung. Bitte versuch es gleich noch einmal.';
+async function busy(b: HTMLButtonElement, fn: () => Promise<void>) {
+  b.disabled = true;
+  try { await fn(); } catch { toast(OFFLINE); } finally { b.disabled = false; }
+}
 
 /* ---------- progress from the synced browser copy ---------- */
 function read<T>(exam: Exam, k: string, d: T): T {
@@ -86,17 +94,19 @@ function read<T>(exam: Exam, k: string, d: T): T {
 function progressOf(exam: Exam) {
   const done = Object.keys(read<Record<string, unknown>>(exam, 'done', {})).length;
   const hist = read<any[]>(exam, 'history', []);
-  const last = hist.length ? hist[hist.length - 1] : null;
+  // Whole mock tests only: a single section says nothing about the overall band.
+  const full = hist.filter((h) => { const b = h && (h.b || h.bands); return h && (!b || Object.values(b).filter((x) => x != null).length >= 4); });
+  const last = full.length ? full[full.length - 1] : null;
   const m = read<unknown>(exam, 'mistakes', {});
   const mistakes = Array.isArray(m) ? m.length : m && typeof m === 'object' ? Object.keys(m).length : 0;
-  return { done, mocks: hist.length, last: last && last.overall != null ? Number(last.overall) : null, lastAt: last ? (last.date || last.d) : null, mistakes };
+  return { done, mocks: full.length, last: last && last.overall != null ? Number(last.overall) : null, lastAt: last ? (last.date || last.d) : null, mistakes };
 }
 
 /* ---------- sections ---------- */
 function hero(o: Overview) {
   const name = (o.user.name || '').trim();
   const out = button('Abmelden', 'lp-btn lp-btn-ghost');
-  out.addEventListener('click', () => busy(out, async () => { await account.logout(); location.href = '/'; }));
+  out.addEventListener('click', () => busy(out, async () => { if (await account.logout()) location.href = '/'; }));
   const sections: [string, string][] = [['paesse', 'Pässe'], ['fortschritt', 'Fortschritt'], ['profil', 'Profil'], ['sicherheit', 'Passwort und Geräte'], ['kaeufe', 'Käufe'], ['mails', 'E-Mails'], ['daten', 'Deine Daten']];
   return el('section', { class: 'kt-hero' },
     el('div', { class: 'aurora', 'aria-hidden': 'true' }, el('b'), el('b'), el('b')),
@@ -170,13 +180,13 @@ function progress() {
     el('div', { class: 'kt-grid2' }, tile('toefl'), tile('ielts')));
 }
 
-function profile(o: Overview) {
+function profile(o: Overview, reload: () => void) {
   const name = el('input', { type: 'text', value: o.user.name, maxlength: '60', autocomplete: 'given-name', placeholder: 'Wie sollen wir dich nennen?' }) as HTMLInputElement;
   const save = button('Speichern');
   const msg = msgLine();
   save.addEventListener('click', () => busy(save, async () => {
     const { status, data } = await api('/api/account/profile', { name: name.value });
-    if (status === 200) show(msg, 'Gespeichert.', true); else show(msg, errText(data.code));
+    if (status === 200) { toast('Gespeichert.'); reload(); } else show(msg, errText(data.code));
   }));
   const how = [o.user.hasPassword ? 'E-Mail und Passwort' : '', o.user.google ? 'Google' : ''].filter(Boolean).join(' und ');
   return card('profil', 'Profil', '',
@@ -195,14 +205,14 @@ function security(o: Overview, reload: () => void) {
   const msg = msgLine();
   save.addEventListener('click', () => busy(save, async () => {
     const { status, data } = await api('/api/account/password', { current: cur.value, password: next.value });
-    if (status === 200) { cur.value = ''; next.value = ''; show(msg, 'Neues Passwort gespeichert. Andere Geräte sind abgemeldet.', true); reload(); return; }
-    show(msg, errText(data.code));
+    if (status === 200) { toast('Neues Passwort gespeichert. Andere Geräte sind abgemeldet.'); reload(); return; }
+    show(msg, data.code === 'password_too_short' && !o.user.hasPassword ? 'Das Passwort braucht mindestens 10 Zeichen.' : errText(data.code));
   }));
   const list = el('ul', { class: 'kt-devices' }, ...o.devices.map((d) => {
     const li = el('li', {}, el('div', {}, el('b', {}, d.device + (d.current ? ' (dieses Gerät)' : '')), el('span', {}, `angemeldet seit ${day(d.since)}, zuletzt aktiv ${day(d.lastSeen)}`)));
     if (!d.current) {
       const b = button('Abmelden', 'lp-btn lp-btn-ghost kt-small');
-      b.addEventListener('click', () => busy(b, async () => { await api('/api/account/devices', { id: d.id }); toast('Gerät abgemeldet.'); reload(); }));
+      b.addEventListener('click', () => busy(b, async () => { const { status, data } = await api('/api/account/devices', { id: d.id }); if (status !== 200) { toast(errText(data.code)); return; } toast('Gerät abgemeldet.'); reload(); }));
       li.append(b);
     }
     return li;
@@ -217,9 +227,9 @@ function security(o: Overview, reload: () => void) {
 
 function purchases(o: Overview) {
   const rows = o.purchases.length
-    ? el('table', { class: 'kt-table' },
+    ? el('div', { class: 'kt-scroll' }, el('table', { class: 'kt-table' },
       el('thead', {}, el('tr', {}, el('th', {}, 'Datum'), el('th', {}, 'Produkt'), el('th', {}, 'Test'), el('th', {}, 'Art'))),
-      el('tbody', {}, ...o.purchases.map((p) => el('tr', {}, el('td', {}, day(p.at)), el('td', {}, PRODUCT[p.product] || p.product), el('td', {}, EXAM_NAME[p.exam] || p.exam), el('td', {}, p.source === 'voucher' ? 'Gutschein' : 'Kauf')))))
+      el('tbody', {}, ...o.purchases.map((p) => el('tr', {}, el('td', {}, day(p.at)), el('td', {}, PRODUCT[p.product] || p.product), el('td', {}, EXAM_NAME[p.exam] || p.exam), el('td', {}, p.source === 'voucher' ? 'Gutschein' : 'Kauf'))))))
     : el('p', { class: 'kt-note' }, 'Noch keine Käufe oder Gutscheine.');
   return card('kaeufe', 'Käufe und Gutscheine', 'Rechnungen schickt dir unser Zahlungsanbieter Paddle direkt nach dem Kauf per E-Mail.', rows);
 }
@@ -229,9 +239,11 @@ function mails(o: Overview) {
   box.checked = o.user.news;
   const msg = msgLine();
   box.addEventListener('change', async () => {
-    const { status } = await api('/api/account/profile', { news: box.checked });
+    box.disabled = true;
+    const { status } = await api('/api/account/profile', { news: box.checked }).catch(() => ({ status: 0 }));
+    box.disabled = false;
     if (status === 200) show(msg, box.checked ? 'Du bekommst ab jetzt Tipps und Neuigkeiten.' : 'Keine Tipps und Neuigkeiten mehr.', true);
-    else { box.checked = !box.checked; show(msg, errText()); }
+    else { box.checked = !box.checked; show(msg, status ? errText() : OFFLINE); }
   });
   return card('mails', 'E-Mails', 'Mails zu deinem Konto (Bestätigung, Passwort, Käufe) bekommst du immer.',
     el('label', { class: 'acc-check kt-check' }, box, el('span', {}, 'Lerntipps und Neuigkeiten zu Prepvio per E-Mail, höchstens zweimal im Monat. Abbestellen geht jederzeit hier.')), msg);
@@ -248,13 +260,8 @@ function dataCard(o: Overview) {
     const msg = msgLine();
     go.addEventListener('click', () => busy(go, async () => {
       const { status, data } = await api('/api/account/delete', { password: pw.value });
-      if (status !== 200) { show(msg, errText(data.code)); return; }
-      try {
-        for (let i = localStorage.length - 1; i >= 0; i--) {
-          const k = localStorage.key(i);
-          if (k && (k.startsWith('toefl.') || k.startsWith('ielts.') || k === 'prepvio.sync')) localStorage.removeItem(k);
-        }
-      } catch { /* storage blocked */ }
+      if (status !== 200) { show(msg, data.code === 'bad_credentials' ? 'Das Passwort stimmt nicht.' : errText(data.code)); return; }
+      account.wipe();
       location.href = '/?konto=geloescht';
     }));
     zone.append(el('p', {}, 'Das löscht dein Konto mit allem Fortschritt und allen Pässen. Das lässt sich nicht rückgängig machen.'),
@@ -266,9 +273,18 @@ function dataCard(o: Overview) {
 }
 
 /* ---------- page ---------- */
+let shown = false;
 async function render() {
-  const { status, data } = await api<Overview>('/api/account/overview');
+  const { status, data } = await api<Overview>('/api/account/overview').catch(() => ({ status: 0, data: {} as Overview }));
+  if (status !== 200 && status !== 401 && !(status === 503 && !account.available())) {
+    if (shown) { toast(OFFLINE); return; }
+    const again = button('Noch einmal versuchen', 'lp-btn lp-btn-primary');
+    again.addEventListener('click', () => busy(again, render));
+    root.replaceChildren(el('div', { class: 'lp-wrap kt-signin' }, el('h1', {}, 'Mein Konto'), el('p', {}, status ? 'Dein Konto lässt sich gerade nicht laden.' : 'Keine Verbindung. Prüf dein Internet.'), again));
+    return;
+  }
   if (status !== 200) {
+    shown = false;
     const b = button('Anmelden', 'lp-btn lp-btn-primary');
     b.addEventListener('click', () => account.open('login'));
     root.replaceChildren(el('div', { class: 'lp-wrap kt-signin' }, el('h1', {}, 'Mein Konto'), el('p', {}, 'Melde dich an, um dein Konto zu sehen.'), b));
@@ -276,8 +292,9 @@ async function render() {
   }
   const reload = () => void render();
   root.replaceChildren(hero(data),
-    el('div', { class: 'lp-wrap kt-body' }, passes(data, reload), progress(), profile(data), security(data, reload), purchases(data), mails(data), dataCard(data)));
-  if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
+    el('div', { class: 'lp-wrap kt-body' }, passes(data, reload), progress(), profile(data, reload), security(data, reload), purchases(data), mails(data), dataCard(data)));
+  if (location.hash && !shown) document.getElementById(location.hash.slice(1))?.scrollIntoView();
+  shown = true;
 }
 
 account.onChange(() => { if (account.user()) void render(); });

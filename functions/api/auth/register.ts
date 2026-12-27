@@ -15,7 +15,9 @@ export const onRequestPost = handle(async ({ request, env, waitUntil }) => {
   // Prepvio is only for adults (terms + AI provider rules): the box must be ticked.
   if (body.adult !== true) throw new HttpError(400, 'adult_required');
   await limit(env.DB, `reg:ip:${clientIp(request)}`, 10, 3_600_000);
-  await limit(env.DB, `reg:mail:${email}`, 3, 3_600_000);
+  // Per address and connection; the wider cap per address keeps strangers from blocking a sign-up.
+  await limit(env.DB, `reg:mail:${email}:${clientIp(request)}`, 3, 3_600_000);
+  await limit(env.DB, `reg:mail:${email}`, 8, 3_600_000);
 
   const existing = await findByEmail(env, email);
   if (existing && (existing.email_verified || existing.google_sub)) {
@@ -27,10 +29,9 @@ export const onRequestPost = handle(async ({ request, env, waitUntil }) => {
   const hash = await hashPassword(password);
   let userId: string;
   if (existing) {
-    // Unconfirmed account (e.g. typo or someone else used this address): the person who
-    // can read the mailbox decides the password.
+    // Not confirmed yet (a retry, or someone else used this address): the new password only travels
+    // with its own confirmation link and never replaces the earlier one here.
     userId = existing.id;
-    await env.DB.prepare('UPDATE users SET password_hash = ?, adult_confirmed_at = ? WHERE id = ?').bind(hash, now(), userId).run();
   } else {
     userId = newUserId();
     try {
@@ -41,7 +42,7 @@ export const onRequestPost = handle(async ({ request, env, waitUntil }) => {
       return fail(409, 'try_again');
     }
   }
-  const token = await issueToken(env, userId, 'verify');
+  const token = await issueToken(env, userId, 'verify', hash);
   waitUntil(sendMail(env, { to: email, ...verifyMail(link(request, '/api/auth/verify?t=', token)) }, { kind: 'Bestätigung', userId }));
   return json({ ok: true, pending: 'verify' });
 });

@@ -192,7 +192,7 @@ ${hairFront(p.style, hair)}${glasses}${earrings}
     [/garden|botanical|greenhouse|park\b|nature/i, 'garden'], [/computer|it help|helpdesk|tech|printer|wifi/i, 'computer'],
     [/\blab\b|laborator|chemistry|biology/i, 'lab'], [/health|clinic|doctor|hospital|pharmacy|dental|medical/i, 'health'],
     [/train|station|railway|metro|subway/i, 'station'], [/\bbus\b|city tour|sightseeing|shuttle/i, 'bus'], [/airport|flight|check-in|boarding|airline/i, 'airport'],
-    [/bike|bicycle|cycl/i, 'bike'], [/\bcar\b|rental car|car rental|parking|garage/i, 'car'], [/market|farm|grocery|stall|food truck/i, 'market'],
+    [/\bbike|bicycle|\bcycl/i, 'bike'], [/\bcar\b|rental car|car rental|parking|garage/i, 'car'], [/market|farm|grocery|stall|food truck/i, 'market'],
     [/cooking|kitchen|chef|bakery|restaurant/i, 'kitchen'], [/caf[eé]|coffee|canteen|dining/i, 'cafe'], [/theat|cinema|concert|box office|opera|stage|ticket/i, 'theater'],
     [/gym|climb|fitness|sport|pool|swim|yoga/i, 'gym'], [/recycl|waste|environment|compost/i, 'recycling'], [/library|archive/i, 'library'],
     [/book ?store|book ?shop|gift shop|store\b|shop\b|boutique/i, 'shop'], [/conference|lecture|seminar|workshop|orientation session|presentation/i, 'conference'],

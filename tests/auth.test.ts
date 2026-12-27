@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeD1 } from './helpers/d1';
-import { resetMigrationState, migrate } from '../functions/_lib/db';
+import { MIGRATIONS, resetMigrationState, migrate } from '../functions/_lib/db';
 import { onRequestPost as register } from '../functions/api/auth/register';
 import { onRequestGet as verify } from '../functions/api/auth/verify';
+import { confirm } from './helpers/confirm';
 import { onRequestPost as login } from '../functions/api/auth/login';
 import { onRequestPost as logout } from '../functions/api/auth/logout';
 import { onRequestPost as forgot } from '../functions/api/auth/forgot';
@@ -11,7 +12,9 @@ import { onRequestGet as me } from '../functions/api/auth/me';
 import { onRequestGet as syncGet, onRequestPost as syncPost } from '../functions/api/sync';
 import { onRequestPost as del } from '../functions/api/account/delete';
 import { userForGoogle, validClaims } from '../functions/api/auth/google/callback';
-import { hashPassword, verifyPassword } from '../functions/_lib/crypto';
+import { onRequest as apiMiddleware } from '../functions/api/_middleware';
+import { hashPassword, sha256, verifyPassword } from '../functions/_lib/crypto';
+import { onRequestPost as password } from '../functions/api/account/password';
 import { onRequestPost as voucher } from '../functions/api/voucher';
 import { onRequestGet as mocks } from '../functions/api/mocks';
 import { onRequestGet as entitlements } from '../functions/api/entitlements';
@@ -20,8 +23,8 @@ const ORIGIN = 'https://prepvio.de';
 let env: any;
 let mails: { to: string; text: string }[];
 
-function ctx(path: string, opts: { method?: string; body?: unknown; cookie?: string; origin?: string | null } = {}) {
-  const headers = new Headers({ 'content-type': 'application/json', 'cf-connecting-ip': '1.2.3.4' });
+function ctx(path: string, opts: { method?: string; body?: unknown; cookie?: string; origin?: string | null; ip?: string } = {}) {
+  const headers = new Headers({ 'content-type': 'application/json', 'cf-connecting-ip': opts.ip ?? '1.2.3.4' });
   if (opts.origin !== null) headers.set('origin', opts.origin ?? ORIGIN);
   if (opts.cookie) headers.set('cookie', opts.cookie);
   const request = new Request(ORIGIN + path, {
@@ -47,8 +50,7 @@ const lastLink = (re: RegExp) => {
 async function signUp(email = 'anna@example.com', password = 'correct horse battery') {
   await call(register, ctx('/api/auth/register', { body: { email, password, adult: true } }));
   const token = lastLink(/verify\?t=(\S+)/);
-  const r = await call(verify, ctx('/api/auth/verify?t=' + encodeURIComponent(token)));
-  return cookieOf(r);
+  return cookieOf(await confirm(env, token));
 }
 
 beforeEach(async () => {
@@ -84,11 +86,21 @@ describe('register, confirm, login', () => {
     expect(((await l1.json()) as any).code).toBe('unverified');
 
     const token = lastLink(/verify\?t=(\S+)/);
-    const v = await call(verify, ctx('/api/auth/verify?t=' + encodeURIComponent(token)));
-    expect(v.status).toBe(302);
+    // Opening the link (mail scanners do that) changes nothing, however often.
+    for (let i = 0; i < 2; i++) {
+      const g = await call(verify, ctx('/api/auth/verify?t=' + encodeURIComponent(token)));
+      expect(g.status).toBe(200);
+      expect(g.headers.get('set-cookie')).toBeNull();
+      expect(await g.text()).toContain('method="post"');
+    }
+    expect((await confirm(env, token, { origin: 'https://evil.example' })).status).toBe(403);
+    expect(env.DB.raw.prepare('SELECT email_verified v FROM users').get().v).toBe(0);
+    const v = await confirm(env, token);
+    expect(v.status).toBe(303);
     expect(v.headers.get('location')).toContain('konto=bestaetigt');
     const again = await call(verify, ctx('/api/auth/verify?t=' + encodeURIComponent(token)));
-    expect(again.headers.get('location')).toContain('link-ungueltig');
+    expect(again.headers.get('location')).toContain('schon-bestaetigt');
+    expect((await confirm(env, 'unknown')).headers.get('location')).toContain('link-ungueltig');
 
     const l2 = await call(login, ctx('/api/auth/login', { body: { email: 'anna@example.com', password: 'correct horse battery', adult: true } }));
     expect(l2.status).toBe(200);
@@ -120,6 +132,45 @@ describe('register, confirm, login', () => {
     let last = 0;
     for (let i = 0; i < 11; i++) last = (await call(login, ctx('/api/auth/login', { body: { email: 'anna@example.com', password: 'wrong password!!' } }))).status;
     expect(last).toBe(429);
+    // ... but only for that connection: a stranger cannot lock the owner out
+    expect((await call(login, ctx('/api/auth/login', { ip: '9.9.9.9', body: { email: 'anna@example.com', password: 'correct horse battery' } }))).status).toBe(200);
+  });
+
+  it('stores no addresses in the counters and clears old ones', async () => {
+    env.DB.raw.prepare("INSERT INTO rate_limits VALUES ('old', 3, ?)").run(Date.now() - 3 * 86_400_000);
+    await signUp();
+    const keys = env.DB.raw.prepare('SELECT key FROM rate_limits').all().map((r: any) => r.key);
+    expect(keys.length).toBeGreaterThan(0);
+    expect(keys).not.toContain('old');
+    expect(keys.join()).not.toMatch(/anna|1\.2\.3\.4/);
+  });
+
+  it('never activates the password a stranger registered for the address', async () => {
+    const reg = (pw: string) => call(register, ctx('/api/auth/register', { body: { email: 'anna@example.com', password: pw, adult: true } }));
+    await reg('strangers password');
+    const strangers = lastLink(/verify\?t=(\S+)/);
+    await reg('correct horse battery');
+    const own = lastLink(/verify\?t=(\S+)/);
+    // two registrations are open: whichever link is used, the person proves which password is theirs
+    for (const t of [strangers, own]) {
+      expect(await (await call(verify, ctx('/api/auth/verify?t=' + encodeURIComponent(t)))).text()).toContain('name="password"');
+      expect((await confirm(env, t)).status).toBe(401);
+    }
+    const ok = await confirm(env, strangers, { password: 'correct horse battery' });
+    expect(ok.headers.get('location')).toContain('konto=bestaetigt');
+    const tryPw = async (pw: string) => (await call(login, ctx('/api/auth/login', { body: { email: 'anna@example.com', password: pw } }))).status;
+    expect(await tryPw('strangers password')).toBe(401);
+    expect(await tryPw('correct horse battery')).toBe(200);
+    expect((await confirm(env, own, { password: 'strangers password' })).headers.get('location')).toContain('schon-bestaetigt');
+    expect(env.DB.raw.prepare("SELECT COUNT(*) n FROM email_tokens WHERE password_hash IS NOT NULL").get().n).toBe(0);
+  });
+
+  it('says whether a new confirmation mail went out', async () => {
+    await call(register, ctx('/api/auth/register', { body: { email: 'anna@example.com', password: 'correct horse battery', adult: true } }));
+    const sent: boolean[] = [];
+    for (let i = 0; i < 4; i++) sent.push(((await (await call(login, ctx('/api/auth/login', { body: { email: 'anna@example.com', password: 'correct horse battery' } }))).json()) as any).sent);
+    expect(sent).toEqual([true, true, true, false]);
+    expect((await confirm(env, lastLink(/verify\?t=(\S+)/))).headers.get('location')).toContain('konto=bestaetigt');
   });
 });
 
@@ -135,6 +186,15 @@ describe('sessions', () => {
     expect(await who(cookies[1])).not.toBeNull();
     // the verify session plus the first login are gone
     expect(await who(cookies[0])).toBeNull();
+  });
+
+  it('signing in again in the same browser does not use up a second device', async () => {
+    const first = await signUp();
+    const log = (cookie?: string) => call(login, ctx('/api/auth/login', { cookie, body: { email: 'anna@example.com', password: 'correct horse battery' } }));
+    let c = cookieOf(await log());
+    for (let i = 0; i < 3; i++) c = cookieOf(await log(c));
+    for (const x of [first, c]) expect(((await (await call(me, ctx('/api/auth/me', { cookie: x }))).json()) as any).user).not.toBeNull();
+    expect(env.DB.raw.prepare('SELECT COUNT(*) n FROM sessions').get().n).toBe(2);
   });
 
   it('logout ends the session', async () => {
@@ -154,6 +214,14 @@ describe('password reset', () => {
     expect((await call(reset, ctx('/api/auth/reset', { body: { token, password: 'another new password' } }))).status).toBe(400);
     expect(((await (await call(me, ctx('/api/auth/me', { cookie: old }))).json()) as any).user).toBeNull();
     expect((await call(login, ctx('/api/auth/login', { body: { email: 'anna@example.com', password: 'a brand new password' } }))).status).toBe(200);
+  });
+
+  it('a password change makes open reset links worthless', async () => {
+    const c = await signUp();
+    await call(forgot, ctx('/api/auth/forgot', { body: { email: 'anna@example.com' } }));
+    const token = lastLink(/reset=(\S+)/);
+    expect((await call(password, ctx('/api/account/password', { cookie: c, body: { current: 'correct horse battery', password: 'changed password 1' } }))).status).toBe(200);
+    expect((await call(reset, ctx('/api/auth/reset', { body: { token, password: 'from the old link' } }))).status).toBe(400);
   });
 
   it('answers the same for unknown addresses', async () => {
@@ -216,6 +284,36 @@ describe('progress sync', () => {
     expect(g2.set).toEqual({});
   });
 
+  it('does not overwrite newer work of another device', async () => {
+    const c = await signUp();
+    const post = async (body: unknown) => (await (await call(syncPost, ctx('/api/sync', { cookie: c, body }))).json()) as any;
+    const a = await post({ set: { 'toefl.done': '{"a":1}' }, base: {} });
+    const v1 = a.at['toefl.done'];
+    expect(v1).toBeGreaterThan(0);
+    const b = await post({ set: { 'toefl.done': '{"b":1}', 'toefl.gen': '[]' }, base: {} }); // never saw the first write
+    expect(b.conflicts).toEqual({ 'toefl.done': { v: '{"a":1}', at: v1 } });
+    expect(b.at['toefl.gen']).toBeGreaterThan(0);
+    const merged = await post({ set: { 'toefl.done': '{"a":1,"b":1}' }, base: { 'toefl.done': v1 } });
+    expect(merged.conflicts).toEqual({});
+    expect(merged.at['toefl.done']).toBeGreaterThan(v1);
+    const gone = await post({ del: ['toefl.done'], base: { 'toefl.done': v1 } });
+    expect(gone.conflicts['toefl.done'].v).toBe('{"a":1,"b":1}');
+    const g = (await (await call(syncGet, ctx('/api/sync', { cookie: c }))).json()) as any;
+    expect(g.at['toefl.done']).toBe(merged.at['toefl.done']);
+    // pages from before versions existed still save
+    expect((await post({ set: { 'toefl.done': '{}' } })).conflicts).toEqual({});
+  });
+
+  it('limits the size of a value and of everything together', async () => {
+    const c = await signUp();
+    const post = async (body: unknown) => (await (await call(syncPost, ctx('/api/sync', { cookie: c, body }))).json()) as any;
+    expect((await post({ set: { 'toefl.x': 'x'.repeat(1_000_001) } })).code).toBe('value_too_large');
+    const mb = 'x'.repeat(1_000_000);
+    for (let i = 0; i < 4; i++) expect((await post({ set: { [`toefl.a${i}`]: mb, [`toefl.b${i}`]: mb, [`toefl.c${i}`]: mb } })).ok).toBe(true);
+    expect((await post({ set: { 'toefl.more': 'x' } })).code).toBe('storage_full');
+    expect((await post({ set: { 'toefl.a0': '{}' } })).ok).toBe(true); // shrinking always works
+  });
+
   it('deletes the account with all data', async () => {
     const c = await signUp();
     await call(syncPost, ctx('/api/sync', { cookie: c, body: { set: { 'toefl.done': '{}' } } }));
@@ -244,5 +342,53 @@ describe('passes via voucher', () => {
     const e = (await (await call(entitlements, ctx('/api/entitlements', { cookie: c }))).json()) as any;
     expect(e.toefl).toMatchObject({ active: true, plan: 'basis', mocks: 3 });
     expect(e.ielts.active).toBe(false);
+  });
+});
+
+describe('voucher edge cases', () => {
+  const redeem = async (c: string, code: string) => { const r = await call(voucher, ctx('/api/voucher', { cookie: c, body: { code } })); return { status: r.status, code: ((await r.json()) as any).code }; };
+
+  it('an extension needs a pass and is not used up without one', async () => {
+    env.VOUCHERS = 'EXTRA=toefl:extend:5,PLUS-1=toefl:plus:5';
+    const c = await signUp();
+    expect(await redeem(c, 'EXTRA')).toEqual({ status: 409, code: 'needs_pass' });
+    expect((await redeem(c, 'PLUS-1')).status).toBe(200);
+    expect((await redeem(c, 'EXTRA')).status).toBe(200);
+  });
+
+  it('never exceeds the maximum, answers a double click cleanly and stays used after deletion', async () => {
+    env.VOUCHERS = 'ONCE=toefl:plus:1';
+    const [a, b] = [await signUp('a@example.com'), await signUp('b@example.com')];
+    const twice = await Promise.all([redeem(a, 'ONCE'), redeem(a, 'ONCE')]);
+    expect(twice.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect(await redeem(b, 'ONCE')).toEqual({ status: 409, code: 'voucher_exhausted' });
+    expect((await call(del, ctx('/api/account/delete', { cookie: a, body: { password: 'correct horse battery' } }))).status).toBe(200);
+    expect(await redeem(b, 'ONCE')).toEqual({ status: 409, code: 'voucher_exhausted' });
+  });
+});
+
+describe('database upgrade', () => {
+  it('brings the live database (version 7) to the newest schema without losing data', async () => {
+    const db: any = makeD1();
+    db.raw.exec('CREATE TABLE schema_version (version INTEGER NOT NULL)');
+    MIGRATIONS.slice(0, 7).forEach((sqls, i) => { sqls.forEach((q) => db.raw.exec(q)); db.raw.exec(`INSERT INTO schema_version VALUES (${i + 1})`); });
+    const pw = await hashPassword('old password 123');
+    db.raw.prepare("INSERT INTO users (id, email, email_verified, password_hash, created_at) VALUES ('u1', 'old@example.com', 0, ?, 1)").run(pw);
+    db.raw.prepare("INSERT INTO email_tokens (token_hash, user_id, kind, expires_at) VALUES (?, 'u1', 'verify', ?)").run(await sha256('oldtoken'), Date.now() + 1e6);
+    resetMigrationState();
+    await migrate(db);
+    env.DB = db;
+    // a link sent before the update still confirms the account with its password
+    expect((await confirm(env, 'oldtoken')).headers.get('location')).toContain('konto=bestaetigt');
+    expect((await call(login, ctx('/api/auth/login', { body: { email: 'old@example.com', password: 'old password 123' } }))).status).toBe(200);
+  });
+});
+
+describe('unknown API paths', () => {
+  it('answer with JSON, not with the 404 page', async () => {
+    const c = { ...ctx('/api/nope'), next: async () => new Response('<html>', { status: 404, headers: { 'content-type': 'text/html' } }) };
+    const r = await apiMiddleware(c as any);
+    expect(r.status).toBe(404);
+    expect(await r.json()).toMatchObject({ ok: false, code: 'not_found' });
   });
 });

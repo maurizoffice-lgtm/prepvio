@@ -4,10 +4,10 @@ import { readFileSync } from 'node:fs';
 import { makeD1 } from './helpers/d1';
 import { resetMigrationState, migrate } from '../functions/_lib/db';
 import { onRequestPost as register } from '../functions/api/auth/register';
-import { onRequestGet as verify } from '../functions/api/auth/verify';
+import { confirm } from './helpers/confirm';
 import { onRequestPost as voucher } from '../functions/api/voucher';
 import { onRequestGet as entitlements } from '../functions/api/entitlements';
-import { onRequestPost as ai, setModelCall } from '../functions/api/ai';
+import { onRequestPost as ai, setModelCall, usable } from '../functions/api/ai';
 import { toeflExtra, toeflGenPrompt, toeflGradePrompt } from '../functions/_content/toefl-prompts';
 
 const ORIGIN = 'https://prepvio.de';
@@ -31,7 +31,7 @@ async function call(fn: any, c: ReturnType<typeof ctx>) {
 async function signUp() {
   await call(register, ctx('/api/auth/register', { email: 'anna@example.com', password: 'correct horse battery', adult: true }));
   const token = decodeURIComponent(mails[mails.length - 1].match(/verify\?t=(\S+)/)![1]);
-  const r = await call(verify, ctx('/api/auth/verify?t=' + encodeURIComponent(token)));
+  const r = await confirm(env, token);
   return (r.headers.get('set-cookie') || '').split(';')[0];
 }
 async function withPass(code: string) {
@@ -126,6 +126,40 @@ describe('/api/ai access', () => {
     expect(e.toefl.aiLeft).toBe(15);
   });
 
+  it('parallel requests cannot exceed the allowance', async () => {
+    const c = await withPass('TBASE');
+    const all = await Promise.all(Array.from({ length: 18 }, () => grade(c)));
+    expect(all.filter((r) => r.status === 200)).toHaveLength(15);
+    expect(prompts).toHaveLength(15);
+  });
+
+  it('charges nothing for an answer the trainer cannot use', async () => {
+    const c = await withPass('TBASE');
+    for (reply of ['{}', '[]', '{"score":"good"}', 'null']) expect((await grade(c)).status).toBe(502);
+    expect(env.DB.raw.prepare('SELECT COUNT(*) n FROM ai_calls').get().n).toBe(0);
+    expect(usable('toefl', 'generate', 'email', { situation: 'one item without a list' })).toBe(true);
+    expect(usable('toefl', 'generate', 'lcr', [])).toBe(false);
+    expect(usable('ielts', 'grade', 'isp1', { fc: 6, lr: 6, gra: 6 })).toBe(true);
+    expect(usable('ielts', 'grade', 'it2', { fc: 6, lr: 6, gra: 6 })).toBe(false);
+  });
+
+  it('rejects names that only exist on every object', async () => {
+    const c = await withPass('TBASE');
+    expect((await grade(c, { id: 'constructor' })).status).toBe(404);
+    expect((await grade(c, { type: 'constructor' })).status).toBe(400);
+  });
+
+  it('a swapped-in task inside an open mock test uses the mock allowance', async () => {
+    const c = await withPass('TBASE');
+    const item = { situation: 'Your club meeting moved.', task: 'Write an email to Sam.', bullets: ['a', 'b', 'c'] };
+    const buckets = async (mock: unknown) => { await grade(c, { id: 'gemailabc1', item, mock }); return env.DB.raw.prepare('SELECT bucket b FROM ai_calls ORDER BY id DESC LIMIT 1').get().b; };
+    expect(await buckets('A')).toBe('mock');
+    expect(await buckets('D')).toBe('train'); // not in the basis pass
+    expect(await buckets(undefined)).toBe('train');
+    for (let i = 1; i < 24; i++) expect((await grade(c, { id: 'mem1' })).status).toBe(200);
+    expect(((await (await grade(c, { id: 'mem1' })).json()) as any).code).toBe('mock_quota_exhausted');
+  }, 20_000);
+
   it('accepts a generated writing task only in the expected shape', async () => {
     const c = await withPass('TBASE');
     const item = { situation: 'Your club meeting moved.', task: 'Write an email to Sam.', bullets: ['a', 'b', 'c'], gen: true };
@@ -136,7 +170,7 @@ describe('/api/ai access', () => {
 
   it('generates items; targeted training needs Plus', async () => {
     const basis = await withPass('TBASE');
-    reply = '[]';
+    reply = '[{"line":"x"}]';
     const gen = (c: string, extra: unknown) => call(ai, ctx('/api/ai', { exam: 'toefl', task: 'generate', type: 'lcr', count: 5, extra, avoid: 'old topic' }, c));
     expect((await gen(basis, { mock: true })).status).toBe(200);
     expect(prompts[0]).toContain('Create 5 "Listen and Choose a Response"');

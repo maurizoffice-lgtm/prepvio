@@ -90,6 +90,12 @@ export const MIGRATIONS: string[][] = [
     `CREATE INDEX IF NOT EXISTS mail_log_user ON mail_log(user_id, created_at)`,
     `ALTER TABLE purchases ADD COLUMN code TEXT`,
   ],
+  // 8: the password chosen at sign-up travels with its confirmation link (see auth/verify.ts), and
+  //    vouchers stay used up when the account that redeemed them is deleted (only a count, no person)
+  [
+    `ALTER TABLE email_tokens ADD COLUMN password_hash TEXT`,
+    `CREATE TABLE IF NOT EXISTS voucher_deleted (ref TEXT PRIMARY KEY, n INTEGER NOT NULL)`,
+  ],
 ];
 
 let ready: Promise<void> | null = null;
@@ -112,7 +118,14 @@ async function run(db: D1Database): Promise<void> {
   while (v < MIGRATIONS.length) {
     const stmts = MIGRATIONS[v].map((sql) => db.prepare(sql));
     stmts.push(db.prepare('INSERT INTO schema_version (version) VALUES (?)').bind(v + 1));
-    await db.batch(stmts);
+    try {
+      await db.batch(stmts);
+    } catch (e) {
+      // Another worker may have run the same step at the same moment.
+      const again = await db.prepare('SELECT MAX(version) AS v FROM schema_version').first<{ v: number | null }>();
+      if ((again?.v ?? 0) <= v) throw e;
+      v = again!.v! - 1;
+    }
     v++;
   }
 }

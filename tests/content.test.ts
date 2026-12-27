@@ -26,7 +26,7 @@ const questions = (type: string, item: any): number => {
 };
 
 describe('content pool', () => {
-  it('has items for all eleven task types', () => {
+  it('has items for all twelve task types', () => {
     for (const t of TYPES) expect(POOL[t]?.length, t).toBeGreaterThan(0);
   });
   it('has unique ids per type', () => {
@@ -42,6 +42,30 @@ describe('content pool', () => {
     };
     for (const t of ['daily', 'acad', 'lconv', 'lann', 'ltalk']) for (const it of POOL[t]) for (const q of it.qs) check(q, `${t}/${it.id}`);
     for (const it of POOL.lcr) check(it, `lcr/${it.id}`);
+  });
+});
+
+describe('content quality', () => {
+  const GENDER: Record<string, string> = { buttery: 'M', glassy: 'M', airy: 'W', rounded: 'W' };
+  it('voices fit the speakers', () => {
+    for (const it of POOL.lconv) {
+      for (const l of it.lines) expect(GENDER[l[1]], `${it.id} ${l[0]} ${l[1]}`).toBe(l[0]);
+      expect(new Set(it.lines.map((l: string[]) => l[1])).size, it.id).toBe(2);
+    }
+    for (const it of POOL.repeat) {
+      const m = it.desc.match(/what (he|she) says/);
+      if (m) expect(GENDER[it.v], it.id).toBe(m[1] === 'he' ? 'M' : 'W');
+    }
+  });
+  it('Complete the Words uses American spelling (the gaps are scored letter by letter)', () => {
+    const british = /\b\w*(anisation|vour|olour|bour|avelled|avelling|ancelled)\w*\b|\b(emphasise|standardised|memorising|minimise|optimised|specialised|stabilise|recognise|immunised|centre|(kilo|milli|centi)?metres?|fibres?)\b/i;
+    for (const it of POOL.cw) expect(it.text || it.gaps, it.id).not.toMatch(british);
+  });
+  it('letters that are part of a name are not remapped in explanations', () => {
+    const an4 = POOL.lann.find((x) => x.id === 'an4');
+    expect(an4.qs.map((q: any) => q.ex).join(' ')).toContain('Gruppe B zur Aussichtsplattform');
+    const mdl6 = POOL.daily.find((x) => x.id === 'mdl6');
+    expect(mdl6.qs.map((q: any) => q.ex).join(' ')).toContain('Hall B');
   });
 });
 

@@ -16,7 +16,12 @@ function h(tag, attrs, ...kids){
   for (const c of kids.flat(Infinity)){ if (c==null || c===false) continue; el.append(c instanceof Node ? c : document.createTextNode(String(c))); }
   return el;
 }
-const byId = (type,id) => POOL[type].find(x => x.id===id);
+const byId = (type,id) => (POOL[type]||[]).find(x => x.id===id);
+const de1 = v => v==null ? '–' : (+v).toFixed(1).replace('.',',');   // 4.5 -> "4,5"
+const plural = (n, one, many) => n+' '+(n===1 ? one : many);
+/* a double click must not hit the button that the next task puts in the same place */
+let RENDERED_AT = 0;
+const once = fn => e => { if (e && e.detail && Date.now()-RENDERED_AT<400) return; fn(e); };
 const LETTERS = ['A','B','C','D','E'];
 function toast(msg){ const t=document.getElementById('toast'); t.textContent=msg; t.hidden=false; clearTimeout(toast._t); toast._t=setTimeout(()=>t.hidden=true, 3200); }
 const store = {
@@ -161,18 +166,20 @@ function play(lines){
 }
 function playBrowser(lines){
   return new Promise((res, rej) => {
+    if (play._cancel){ const c = play._cancel; play._cancel = null; c(); }   // a new recording replaces the running one
     speechSynthesis.cancel();
     let i = 0; let stopped = false;
-    play._cancel = () => { stopped = true; speechSynthesis.cancel(); rej({code:'stopped'}); };
+    const cancel = () => { stopped = true; speechSynthesis.cancel(); rej({code:'stopped'}); };
+    play._cancel = cancel;
     const next = () => {
       if (stopped) return;
-      if (i>=lines.length){ ttsSink.state && ttsSink.state({state:'idle', reason:'completed'}); return res({}); }
+      if (i>=lines.length){ if (play._cancel===cancel) play._cancel = null; ttsSink.state && ttsSink.state({state:'idle', reason:'completed'}); return res({}); }
       const l = lines[i]; const u = new SpeechSynthesisUtterance(l.text);
       const vo = browserVoice(l.voice); if (vo){ u.voice = vo; u.lang = vo.lang; } else u.lang='en-US';
       u.rate = SETTINGS.rate; u.pitch = VOICE_GENDER[l.voice]==='M' ? 0.78 : 1.12; const idx=i;
       u.onstart = () => { ttsSink.state && ttsSink.state({state:'speaking'}); ttsSink.line && ttsSink.line({line:idx}); };
       u.onend = () => { i++; next(); };
-      u.onerror = (ev) => { if (!stopped) rej({code:'upstream_error'}); };
+      u.onerror = (ev) => { if (stopped) return; stopped = true; if (play._cancel===cancel) play._cancel = null; rej({code: ev && (ev.error==='canceled'||ev.error==='interrupted') ? 'stopped' : 'upstream_error'}); };
       speechSynthesis.speak(u);
     };
     next();
@@ -188,7 +195,11 @@ if (hasBrowserTTS()) { try{ speechSynthesis.getVoices(); speechSynthesis.onvoice
 const CLOCK = {section:null, unit:null};   // {end, onExpire, soft, fired}
 let localTimers = [];
 function clearLocal(){ localTimers.forEach(t=>clearInterval(t)); localTimers=[]; }
-function setUnitClock(sec, onExpire, soft){ CLOCK.unit = sec? {end:Date.now()+sec*1000, onExpire, soft, fired:false} : null; tick(); }
+let RESUME_LEFT = null;   // seconds left on the task clock when the run was paused
+function setUnitClock(sec, onExpire, soft){
+  if (RESUME_LEFT!=null && sec){ sec = soft && RESUME_LEFT<=0 ? 0 : Math.min(sec, Math.max(1, RESUME_LEFT)); RESUME_LEFT = null; }
+  CLOCK.unit = sec? {end:Date.now()+sec*1000, onExpire, soft, fired:false} : null; tick();
+}
 function fmt(s){ s=Math.max(0,Math.ceil(s)); const m=Math.floor(s/60); return m+':'+String(s%60).padStart(2,'0'); }
 function tick(){
   const el = document.getElementById('clock'); const now = Date.now();
@@ -274,26 +285,34 @@ const MOCK_STATIC = new Set(); for (const m of MOCKS) for (const k of ['reading'
 function mockSwap(){ return store.get('mockSwap', {}); }
 function isMock(t,id){ if (MOCK_STATIC.has(t+':'+id)) return true; const sw=mockSwap(); return Object.values(sw).some(m=>Object.values(m).includes(id)); }
 function trainPool(t){ return POOL[t].filter(x=>!isMock(t,x.id)); }
+/* mock test that uses this AI-written item, or null */
+function mockOfGen(id){ const e = Object.entries(mockSwap()).find(([,m])=>Object.values(m||{}).includes(id)); return e ? e[0] : null; }
+/* an AI item may only replace a mock item if the test keeps its length: same number of questions, 10 gaps */
+function fitForMock(t, id, orig){
+  const it = byId(t,id), o = byId(t,orig); if (!it || !o) return false;
+  if (t==='cw') return cwBuild(it).n===10;
+  if (o.qs){ if (!it.qs || it.qs.length<o.qs.length) return false; it.qs = it.qs.slice(0, o.qs.length); const g = store.get('gen', {}); const s = (g[t]||[]).find(x=>x.id===id); if (s){ s.qs = it.qs; store.set('gen', g); } }
+  return true;
+}
+const GEN_CHUNK = 8;   // the server accepts at most 8 items per request
 function mockIds(mock, key, t){ const sw=(mockSwap()[mock.id])||{}; return (mock[key][t]||[]).map(id=>{ const n=sw[t+':'+id]; return n && byId(t,n) ? n : id; }); }
 function knownInMock(mock){ const done=store.get('done',{}); const out=[]; for (const k of ['reading','listening','writing','speaking']) for (const t of Object.keys(mock[k])) for (const id of mockIds(mock,k,t)) if (done[t+':'+id]) out.push({t,id,orig:(mock[k][t]||[])[mockIds(mock,k,t).indexOf(id)]}); return out; }
 async function refreshMock(mock, onStep){
   const known = knownInMock(mock); const sw = mockSwap(); const m = sw[mock.id] ||= {};
   const done = store.get('done',{});
-  const byType = {}; for (const x of known) (byType[x.t] ||= []).push(x);
+  let n = 0; const byType = {}; for (const x of known) (byType[x.t] ||= []).push(x);
   for (const [t, list] of Object.entries(byType)){
     onStep && onStep(TYPES[t].name);
-    let newIds = [];
+    const assign = (part, ids) => { const free = ids.slice(); for (const x of part){ const k = free.findIndex(id=>fitForMock(t, id, x.orig)); if (k<0) continue; m[t+':'+x.orig] = free.splice(k,1)[0]; n++; } store.set('mockSwap', sw); };
     if (GEN[t]){
-      const chunks=[]; for (let i=0;i<list.length;i+=10) chunks.push(list.slice(i,i+10));
-      for (const c of chunks) newIds.push(...await generate(t, '\n\nThese items will be used in a full mock test, so match the difficulty of the upper module exactly.', c.length));
+      const chunks=[]; for (let i=0;i<list.length;i+=GEN_CHUNK) chunks.push(list.slice(i,i+GEN_CHUNK));
+      for (const c of chunks) assign(c, await generate(t, '\n\nThese items will be used in a full mock test, so match the difficulty of the upper module exactly.', c.length));
     } else {
-      newIds = trainPool(t).filter(x=>!done[t+':'+x.id]).map(x=>x.id);
+      assign(list, trainPool(t).filter(x=>!done[t+':'+x.id]).map(x=>x.id));
     }
-    list.forEach((x,i)=>{ if (newIds[i]) m[t+':'+x.orig] = newIds[i]; });
-    store.set('mockSwap', sw);
   }
   pushProfile();
-  return known.length;
+  return n;
 }
 function buildMock(mock, only){
   const secs=[];
@@ -315,7 +334,7 @@ function totalUnits(){ return RUN.secs.reduce((a,s)=>a+s.units.length,0); }
 function doneUnits(){ let n=0; for(let i=0;i<RUN.si;i++) n+=RUN.secs[i].units.length; return n+RUN.ui; }
 
 function startRun(run){
-  RUN=run; VIEW='run'; stopAudio(); clearLocal(); CLOCK.section=null; CLOCK.unit=null;
+  RUN=run; VIEW='run'; stopAudio(); clearLocal(); CLOCK.section=null; CLOCK.unit=null; RESUME_LEFT=null;
   startSection(); renderUnit(); window.scrollTo(0,0);
 }
 function sectionClock(sec){
@@ -323,8 +342,7 @@ function sectionClock(sec){
   return {end:Date.now()+sec*1000, onExpire:()=>{ toast('Zeit für '+SEC[s.key].name+' abgelaufen'); nextSection(); }, fired:false};
 }
 function startSection(){
-  const s = RUN.secs[RUN.si];
-  CLOCK.section = (RUN.mode==='exam' && SECTION_TIME[s.key]) ? sectionClock(SECTION_TIME[s.key]) : null;
+  CLOCK.section = null;   // the section clock starts with the click on "Abschnitt starten"
   if (RUN.mode==='exam') RUN.showIntro = true;
 }
 /* ---------- progress saving ---------- */
@@ -332,13 +350,8 @@ function startSection(){
 let DRAFT_SIG='', DRAFT_T=0, RUNSYNC_T=0;
 function hasContent(r){
   if (!r) return false;
-  if (wordCount(r.text)) return true;
-  if (Array.isArray(r.ans) && r.ans.some(x=>x!=null && x!=='')) return true;
-  if (r.fill && Object.values(r.fill).some(x=>x)) return true;
-  if (Array.isArray(r.order) && r.order.length) return true;
-  if (Array.isArray(r.tx) && r.tx.some(Boolean)) return true;
-  if (Array.isArray(r.sc) && r.sc.some(x=>x!=null)) return true;
-  return Object.keys(r).some(k=>!['played','audioDone','revealed'].includes(k) && r[k]!=null && r[k]!=='' && !(Array.isArray(r[k]) && !r[k].length) && !(typeof r[k]==='object' && !Array.isArray(r[k]) && !Object.keys(r[k]).length));
+  const some = (a, f) => Array.isArray(a) && a.some(f || (x=>x!=null && x!==''));
+  return wordCount(r.text)>0 || some(r.ans) || some(r.vals) || some(r.slots, x=>x!=null) || some(r.tx) || some(r.sc) || some(r.self) || !!r.ai || r.score!=null;
 }
 function autosaveUnit(force){
   try{
@@ -362,41 +375,86 @@ function dropRun(id){
   const m = store.get('runs', {}); delete m[id]; store.set('runs', m);
   if (DB) DB.doc('runs/'+id).set({snap:null, savedAt:Date.now()}).catch(()=>{});
 }
+/* the same run open in two tabs: the tab that saved last owns it, the other one lets go */
+const TAB_ID = Math.random().toString(36).slice(2,10); let SAVED_SIG = null;
+function takenOver(){
+  if (!RUN || RUN.finished) return false;
+  const s = store.get('runs', {})[RUN.id];
+  if (s) return !!s.tab && s.tab!==TAB_ID && (s.savedAt||0) > (RUN.savedAt||0);
+  return RUN.mode==='exam' && !!(store.get('results', {})[RUN.id]);
+}
+function yieldRun(){ RUN = null; goHome(true); toast('Auf einem anderen Gerät oder in einem anderen Tab fortgesetzt. Mit „Fortsetzen“ machst du hier weiter.'); }
+/* only what holds work is worth keeping: a started mock test or a training run with at least one answer */
+function worthSaving(run){ return Object.values(run.resp||{}).some(hasContent) || (run.mode==='exam' && Object.keys(run.seen||{}).length>0); }
 function syncRunSnap(snap, force){
   if (!DB || !snap) return; if (!force && Date.now()-RUNSYNC_T < 15000) return; RUNSYNC_T = Date.now();
   DB.doc('runs/'+snap.id).set({snap, savedAt: Date.now()}).catch(()=>{});
 }
 function saveRun(force){
+  if (VIEW!=='run' || !RUN || RUN.finished) return false;
+  if (takenOver()){ yieldRun(); return false; }
   autosaveWriting(force===true);
-  if (VIEW!=='run' || !RUN || RUN.finished) return;
-  const snap = Object.assign({}, RUN, {secLeft: CLOCK.section && !CLOCK.section.fired ? Math.max(0,(CLOCK.section.end-Date.now())/1000) : null, savedAt: Date.now()});
-  const m = store.get('runs', {}); m[snap.id]=snap; store.set('runs', m); syncRunSnap(snap, force===true);
+  if (!worthSaving(RUN)) return false;
+  /* a new time only when something was answered: an idle page must not look newer than the device in use */
+  const sig = JSON.stringify([RUN.id, RUN.si, RUN.ui, RUN.resp, !!RUN.showIntro]);
+  if (sig!==SAVED_SIG || !RUN.savedAt){ SAVED_SIG = sig; RUN.savedAt = Date.now(); RUN.tab = TAB_ID; }
+  const left = c => Math.max(0,(c.end-Date.now())/1000);
+  const snap = Object.assign({}, RUN, {secLeft: CLOCK.section && !CLOCK.section.fired ? left(CLOCK.section) : null, unitLeft: CLOCK.unit ? (CLOCK.unit.fired ? 0 : left(CLOCK.unit)) : null});
+  const m = store.get('runs', {});
+  /* one paused training per task type is enough, every answer is stored as an attempt anyway */
+  if (!m[snap.id] && snap.mode==='train') for (const x of Object.values(m)) if (x && x.mode==='train' && x.title===snap.title){ delete m[x.id]; if (DB) DB.doc('runs/'+x.id).set({snap:null, savedAt:Date.now()}).catch(()=>{}); }
+  m[snap.id]=snap; store.set('runs', m); syncRunSnap(snap, force===true);
+  return true;
 }
 setInterval(saveRun, 3000);
 document.addEventListener('visibilitychange', ()=>{ if (document.hidden){ if (VIEW==='run' && RUN) recordStats(true); saveRun(true); } });
 window.addEventListener('pagehide', ()=>saveRun(true));
+/* Tasks that are no longer available (a mock item after the pass ended) leave the run. */
+function dropMissing(run){
+  const at = ukey(run.si,run.ui); const out = Object.assign({}, run, {secs:[], resp:{}, seen:{}, recUnits:{}, si:0, ui:0}); let found = false;
+  run.secs.forEach((s,si)=>{ const units=[]; const nsi=out.secs.length;
+    s.units.forEach((u,ui)=>{ const k=ukey(si,ui);
+      if (!found && (k===at || si>run.si || (si===run.si && ui>=run.ui)) && byId(u.type,u.id)){ out.si=nsi; out.ui=units.length; found=true; }
+      if (!byId(u.type,u.id)) return;
+      const nk=ukey(nsi,units.length); units.push(u);
+      for (const f of ['resp','seen','recUnits']) if (run[f] && run[f][k]!=null) out[f][nk]=run[f][k]; });
+    if (units.length) out.secs.push(Object.assign({}, s, {units})); });
+  if (!found && out.secs.length){ out.si=out.secs.length-1; out.ui=out.secs[out.si].units.length-1; }
+  return out;
+}
 function resumeRun(id){
-  const r = getRuns().find(x=>x.id===id) || getRuns()[0]; if (!r) return;
+  let r = getRuns().find(x=>x.id===id) || getRuns()[0]; if (!r) return;
+  if (r.mode==='train' && r.secs.some(s=>s.units.some(u=>!byId(u.type,u.id)))){
+    r = dropMissing(r);
+    if (!r.secs.length){ dropRun(r.id); toast('Diese Aufgaben sind gerade nicht in deinem Pass.'); renderHome(); return; }
+  }
   stopAudio(); clearLocal(); CLOCK.unit=null;
   RUN = r; VIEW='run';
-  CLOCK.section = r.secLeft!=null ? sectionClock(r.secLeft) : null;
+  CLOCK.section = r.secLeft!=null && !r.showIntro ? sectionClock(r.secLeft) : null;
+  RESUME_LEFT = r.unitLeft!=null && !r.showIntro ? r.unitLeft : null;
   const res = RUN.resp[ukey(RUN.si,RUN.ui)];
-  if (res && res.played && !res.audioDone) res.audioDone = true;
-  renderUnit(); window.scrollTo(0,0);
+  /* interrupted in the middle of a recording: it may start again, but only once */
+  if (res && res.played && !res.audioDone){ if (res.replayed) res.audioDone = true; else { res.replayed = true; res.played = false; } }
+  SAVED_SIG = null;   // this page owns the run from now on
+  renderUnit(); window.scrollTo(0,0); saveRun(true);
 }
 function nextSection(){
-  stopAudio(); clearLocal(); stopDict(); CLOCK.unit=null;
+  if (takenOver()) return yieldRun();
+  stopAudio(); clearLocal(); stopDict(); CLOCK.unit=null; RESUME_LEFT=null;
   if (RUN.si < RUN.secs.length-1){ RUN.si++; RUN.ui=0; startSection(); renderUnit(); }
   else finishRun();
 }
 function nextUnit(){
+  if (takenOver()) return yieldRun();
   autosaveWriting(true);
-  stopAudio(); clearLocal(); stopDict(); CLOCK.unit=null; setTimeout(saveRun,0);
+  stopAudio(); clearLocal(); stopDict(); CLOCK.unit=null; RESUME_LEFT=null; setTimeout(saveRun,0);
   const s = RUN.secs[RUN.si];
   if (RUN.ui < s.units.length-1){ RUN.ui++; renderUnit(); }
   else nextSection();
-  window.scrollTo(0,0);
+  window.scrollTo(0,0); focusTop();
 }
+/* keyboard and screen reader users continue at the top of the new task */
+function focusTop(){ if (document.activeElement && document.activeElement!==document.body) return; const t = APP.querySelector('h1,h2,h3'); if (t){ t.tabIndex=-1; t.focus({preventScroll:true}); } }
 function saveResult(r){
   try{ const m = store.get('results', {}); m[r.id]=r;
     const ids = Object.keys(m).sort((a,b)=>(m[b].finished||0)-(m[a].finished||0)); ids.slice(15).forEach(k=>delete m[k]); store.set('results', m); }catch(e){}
@@ -406,12 +464,27 @@ function getResults(){ return Object.values(store.get('results', {})).filter(r=>
 function openResult(id){
   const r = getResults().find(x=>x.id===id); if (!r) return;
   stopAudio(); clearLocal(); stopDict(); CLOCK.section=null; CLOCK.unit=null; TOKEN++;
+  if (r.secs.some(s=>s.units.some(u=>!byId(u.type,u.id)))){ RUN = null; VIEW='results'; renderLockedResult(r); window.scrollTo(0,0); return; }
+  /* a grade given later in the task overview counts here too */
+  const at = store.get('attempts', []);
+  r.secs.forEach((s,si)=>s.units.forEach((u,ui)=>{ const x = r.resp[ukey(si,ui)]; if (!x || x.score!=null || !['email','disc','interview'].includes(u.type)) return; const a = at.find(y=>y.key===attemptKeyOf(r.id,u)); if (a && a.score!=null) Object.assign(x, {score:a.score, ai:a.ai||undefined, src:a.ai?'ai':'self'}); }));
   RUN = r; VIEW='results'; renderResults(); window.scrollTo(0,0);
 }
+/* The pass has ended, so the tasks themselves are not on this device: show the stored bands. */
+function renderLockedResult(r){
+  renderBar(); APP.replaceChildren();
+  const hist = store.get('history', []).find(x=>x.id===r.id) || {b:r.bands||{}, overall:r.overall};
+  const tiles = h('div',{class:'bands'}, ['reading','listening','writing','speaking'].map(k=>h('div',{class:'bandtile sec-'+k}, h('span',{class:'eyebrow', style:'color:inherit'}, SEC[k].name), h('span',{class:'v', style:'color:var(--ink)'}, de1((hist.b||{})[k])))),
+    hist.overall!=null ? h('div',{class:'bandtile overall'}, h('span',{class:'eyebrow', style:'color:inherit'},'Gesamt'), h('span',{class:'v'}, de1(hist.overall)), h('span',{class:'small muted'}, CEFR(hist.overall)+' · ≈ '+CONC[hist.overall]+' (0–120)')) : null);
+  APP.append(h('div',{class:'stack results-view'}, h('div',null, h('div',{class:'eyebrow'},'Auswertung · Schätzung'), h('h1',null,r.title), h('p',{class:'muted'}, new Date(r.finished).toLocaleString('de-DE',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'}))), tiles,
+    h('div',{class:'directions'}, 'Dieser Probetest ist gerade nicht in deinem Pass. Deine Bänder bleiben gespeichert. Aufgaben, Lösungen und Bewertungen siehst du wieder, sobald ein Pass den Test öffnet.'),
+    h('div',null, h('button',{class:'btn primary', onclick:()=>goHome(true)},'Zum Hauptmenü'))));
+}
 function finishRun(){
+  if (takenOver()) return yieldRun();
   autosaveWriting(true); TOKEN++;
   CLOCK.section=null; CLOCK.unit=null; stopAudio(); clearLocal(); stopDict();
-  RUN.finished = Date.now(); if (RUN.mode==='exam') saveResult(RUN); dropRun(RUN.id); recordStats(true); VIEW='results'; renderResults(); window.scrollTo(0,0);
+  RUN.finished = Date.now(); if (RUN.mode==='exam'){ const res = computeResults(RUN); RUN.bands = bandsOf(res); RUN.overall = res.overall; saveResult(RUN); } dropRun(RUN.id); recordStats(true); VIEW='results'; renderResults(); window.scrollTo(0,0);
 }
 function stopDict(){ try{ if (DICT && DICT.active()) DICT.stop().catch(()=>{}); }catch(e){} dictSink.partial=dictSink.final=dictSink.state=null; }
 
@@ -427,22 +500,22 @@ function renderBar(){
     BAR.append(h('span',{class:'clock', id:'clock', hidden:true}));
     const exit = h('button',{class:'btn small ghost', onclick:()=>{
       exit.replaceWith(h('span',{class:'row small'}, 'Beenden und auswerten?',
-        h('button',{class:'btn small', onclick:()=>finishRun()},'Ja'),
-        h('button',{class:'btn small ghost', onclick:()=>renderBar()},'Nein')));
+        h('button',{class:'btn small', onclick:e=>{ if (e.detail<2) finishRun(); }},'Ja'),
+        h('button',{class:'btn small ghost', onclick:e=>{ if (e.detail<2) renderBar(); }},'Nein')));
     }}, 'Beenden');
-    BAR.append(h('button',{class:'btn small', onclick:()=>{ saveRun(true); goHome(true); toast(RUN_SAVED_MSG); }, title:'Zurück zum Hauptmenü, dein Stand bleibt gespeichert'}, '← Hauptmenü'));
+    BAR.append(h('button',{class:'btn small', onclick:()=>{ const ok = saveRun(true); if (VIEW!=='run') return; goHome(true); if (ok) toast(RUN_SAVED_MSG); }, title:'Zurück zum Hauptmenü, dein Stand bleibt gespeichert'}, '← Hauptmenü'));
     BAR.append(exit);
     PBAR.hidden=false; PBAR.firstElementChild.style.width = (100*doneUnits()/totalUnits())+'%';
   } else {
     BAR.append(h('span',{class:'spacer'}));
-    if (VIEW!=='home') BAR.append(h('button',{class:'btn small ghost', onclick:()=>goHome(true)},'Startseite'));
+    if (VIEW!=='home') BAR.append(h('button',{class:'btn small ghost', onclick:()=>goHome(true)},'Hauptmenü'));
     PBAR.hidden=true;
   }
   tick();
 }
 function goHome(force){
   if (VIEW==='run' && !force) return;
-  if (VIEW==='run'){ if (RUN) recordStats(true); saveRun(); }
+  if (VIEW==='run' && RUN && !takenOver()){ recordStats(true); saveRun(); }
   TOKEN++;
   stopAudio(); clearLocal(); stopDict(); CLOCK.section=null; CLOCK.unit=null; VIEW='home'; RUN=null; renderHome(); window.scrollTo(0,0);
 }
@@ -459,7 +532,7 @@ function renderHome(){
   APP.append(h('section',{class:'hero'}, h('div',{class:'aurora','aria-hidden':'true'}, h('b'),h('b'),h('b')),
     h('div',{class:'stack', style:'justify-content:center'},
       h('div',{class:'eyebrow'},'Übungsumgebung · Format ab 2026'),
-      h('h1',null,'Alle elf Aufgabentypen in voller Testlänge'),
+      h('h1',null,'Alle zwölf Aufgabentypen in voller Testlänge'),
       h('p',{class:'muted', style:'max-width:60ch'},'Aufbau, Fragenzahl, Textlängen und Zeiten folgen der offiziellen ETS-Testspezifikation 2026, Writing und Speaking werden nach den offiziellen ETS-Bewertungsrastern bewertet. Die Aufgaben sind auf dem Niveau des schwereren zweiten Testblocks (C1 bis C2) geschrieben und die Band-Umrechnung ist bewusst streng. Wenn du hier 5,5 schaffst, bist du gut vorbereitet.')),
     cd));
 
@@ -508,7 +581,7 @@ function renderHome(){
       const canGen = GEN[t] && SAMPLE && !AI_OFF;
       const genBtn = canGen ? h('button',{class:'btn small ghost', title:'Neue Aufgaben auf hohem Niveau von der KI schreiben lassen', onclick:async()=>{
         genBtn.disabled=true; genBtn.textContent='Erzeuge …';
-        try{ const ids = await generate(t); toast(ids.length+' neue Aufgaben erstellt'); renderHome(); }
+        try{ const ids = await generate(t); toast(plural(ids.length,'neue Aufgabe','neue Aufgaben')+' erstellt'); renderHome(); }
         catch(e){ genBtn.disabled=false; genBtn.textContent='+ Neue (KI)'; toast(e && e.code==='rate_limited' ? 'Gerade zu viele Anfragen, bitte gleich nochmal.' : e && e.code==='not_granted' ? 'KI ist für diese Seite ausgeschaltet.' : 'Erzeugen hat nicht geklappt, bitte nochmal versuchen.'); if (e && e.code==='not_granted'){ AI_OFF=true; } }
       }}, '+ Neue (KI)') : null;
       const st = trainAcc(t);
@@ -598,6 +671,7 @@ function formatPanel(){
   return h('div',{class:'panel'}, h('div',{class:'tabs', role:'tablist'}, tabEls), body);
 }
 
+const AUDIO_FAIL = 'Das Audio ließ sich nicht abspielen. Wähle eine andere Stimme oder einen anderen Browser.';
 function settingsPanel(){
   const st = (ok, label, note) => h('div',{class:'row'}, h('span',{class:'pill '+(ok?'good':'warn')}, ok?'aktiv':'nicht verfügbar'), h('b',null,label), h('span',{class:'muted small'},note));
   const eng = audioEngine();
@@ -608,12 +682,12 @@ function settingsPanel(){
   const rate = h('select',{id:'rateSel', onchange:e=>{SETTINGS.rate=+e.target.value; saveSettings();}},
     [['0.9','langsamer'],['1','normal'],['1.15','schnell (Standard)'],['1.3','sehr schnell, wie unter Muttersprachlern']].map(([v,l])=>h('option',{value:v},l)));
   rate.value = String(SETTINGS.rate);
-  const testBtn = h('button',{class:'btn small', onclick:()=>{ play([{text:'This is a sound check for your listening practice.', voice:'buttery'},{text:'And this is a second voice.', voice:'airy'}]).catch(e=>toast(e.code==='none'?'Keine Sprachausgabe in dieser Ansicht. Die Transkripte bleiben verfügbar.':'Audio nicht möglich ('+e.code+')')); }}, h('span',{svg:IC.play}), 'Audio testen');
+  const testBtn = h('button',{class:'btn small', onclick:()=>{ if (testBtn.disabled) return; testBtn.disabled = true; play([{text:'This is a sound check for your listening practice.', voice:'buttery'},{text:'And this is a second voice.', voice:'airy'}]).catch(e=>{ if (e && e.code==='stopped') return; toast(e && e.code==='none' ? 'Keine Sprachausgabe in dieser Ansicht. Die Transkripte bleiben verfügbar.' : AUDIO_FAIL); }).finally(()=>{ testBtn.disabled = false; }); }}, h('span',{svg:IC.play}), 'Audio testen');
   return h('div',{class:'panel stack'},
     h('div',{class:'stack-s'},
       st(!!eng, 'Sprachausgabe', eng==='claude'?'Claude-Stimmen (vier Stimmen)': eng==='browser'?'Browser-Stimmen':'Transkripte werden stattdessen angezeigt'),
       st(!!DICT, 'Spracheingabe für Speaking', DICT?'Dein Mikrofon wird mitgeschrieben und automatisch ausgewertet':'Ohne Mikrofon: laut sprechen und optional tippen'),
-      st(!!SAMPLE && !AI_OFF, 'KI-Bewertung', SAMPLE?'Writing und Interview mit Feedback auf der 0–5-Skala':'Selbsteinschätzung nach Raster')),
+      st(!!SAMPLE && !AI_OFF, 'KI-Bewertung', SAMPLE?'Writing und Interview mit Feedback auf der 0–5-Skala, im Pass und im Probetest-Paket enthalten':'Selbsteinschätzung nach Raster')),
     h('div',{class:'settings'}, h('label',{for:'audioSel'},'Audioquelle'), sel, h('label',{for:'rateSel'},'Tempo'), rate, testBtn),
     CAPS_READY ? null : h('p',{class:'small muted'},'Funktionen werden geladen …'),
     h('p',{class:'small muted'},'Im echten Test siehst du bei Speaking einen Interviewer im Video und hörst verschiedene Akzente. Hier ersetzen animierte Sprecherkarten das Video, die Stimmen kommen aus der Sprachausgabe.'));
@@ -658,7 +732,7 @@ function renderType(t){
     st && st.t ? h('span',{class:'pill'}, Math.round(st.c/st.t*100)+' % richtig in diesen Aufgaben') : null));
   const genBtn = (GEN[t] && SAMPLE && !AI_OFF) ? h('button',{class:'btn', onclick:async()=>{
       genBtn.disabled=true; genBtn.textContent='Erzeuge …';
-      try{ const ids = await generate(t); toast(ids.length+' neue Aufgaben erstellt'); renderType(t); }
+      try{ const ids = await generate(t); toast(plural(ids.length,'neue Aufgabe','neue Aufgaben')+' erstellt'); renderType(t); }
       catch(e){ genBtn.disabled=false; genBtn.textContent='+ Neue Aufgaben erstellen (KI)'; toast(e && e.code==='rate_limited' ? 'Gerade zu viele Anfragen, bitte gleich nochmal.' : 'Erzeugen hat nicht geklappt, bitte nochmal versuchen.'); }
     }}, '+ Neue Aufgaben erstellen (KI)') : null;
   wrap.append(h('div',{class:'row'},
@@ -693,6 +767,7 @@ function renderUnit(){
   const s = RUN.secs[RUN.si];
   if (RUN.mode==='exam' && RUN.showIntro){ return renderSectionIntro(s); }
   const u = curUnit(); const T = TYPES[u.type]; const r = curResp(); const item = byId(u.type, u.id);
+  RENDERED_AT = Date.now();
   (RUN.seen ||= {})[ukey(RUN.si,RUN.ui)] = 1;
   const wrap = h('div',{class:'stack'});
   wrap.append(h('div',{class:'row', style:'justify-content:space-between'},
@@ -700,17 +775,17 @@ function renderUnit(){
   if (RUN.mode==='train' && RUN.ui===0) wrap.append(h('div',{class:'directions'}, h('b',null,'So funktioniert es. '), T.de, h('ul',{style:'margin:8px 0 0;padding-left:18px'}, T.tips.map(t=>h('li',null,t)))));
   const ctx = {mode:RUN.mode, reveal: !!r.revealed, item, resp:r, unit:u, next:()=>nextUnit(), setNextEnabled:(on)=>{ nextBtn.disabled=!on; }};
   if (RUN.focus && (u.type==='email'||u.type==='disc')) wrap.append(h('div',{class:'directions', style:'border-color:var(--warn)'}, h('b',null,'Achte besonders auf: '), RUN.focus.map(f=>W_CATS[f.cat]).join(' · '),
-    h('ul',{style:'margin:6px 0 0;padding-left:18px'}, RUN.focus.flatMap(f=>f.ex||[]).slice(0,4).map(x=>h('li',{class:'small'}, h('span',{style:'text-decoration:line-through'}, x.quote||''), x.fix? ' → '+x.fix : '')))));
+    h('ul',{style:'margin:6px 0 0;padding-left:18px'}, RUN.focus.flatMap(f=>f.ex||[]).filter(x=>x && (x.quote||x.fix)).slice(0,4).map(x=>h('li',{class:'small'}, h('span',{style:'text-decoration:line-through'}, x.quote||''), x.fix? ' → '+x.fix : '')))));
   const view = RENDER[u.type](ctx);
   wrap.append(view);
   // footer
   const foot = h('div',{class:'foot'});
   const isLast = RUN.si===RUN.secs.length-1 && RUN.ui===s.units.length-1;
-  const nextBtn = h('button',{class:'btn primary', id:'nextBtn', onclick:()=>nextUnit()}, isLast ? 'Abschließen und auswerten' : 'Weiter');
+  const nextBtn = h('button',{class:'btn primary', id:'nextBtn', onclick:once(()=>nextUnit())}, isLast ? 'Abschließen und auswerten' : 'Weiter');
   const objective = !['email','disc','repeat','interview'].includes(u.type);
   if (RUN.mode==='train' && objective && !r.revealed){
     foot.append(h('span',{class:'muted small'}, 'Erst prüfen, dann weiter.'));
-    foot.append(h('div',{class:'row'}, h('button',{class:'btn ghost', onclick:()=>nextUnit()},'Überspringen'), h('button',{class:'btn primary', onclick:()=>{ stopAudio(); r.revealed=true; recordStats(false); renderUnit(); }},'Antwort prüfen')));
+    foot.append(h('div',{class:'row'}, h('button',{class:'btn ghost', onclick:once(()=>nextUnit())},'Überspringen'), h('button',{class:'btn primary', onclick:once(()=>{ stopAudio(); r.revealed=true; recordStats(false); renderUnit(); const ex=APP.querySelector('.explain'); if (ex){ ex.tabIndex=-1; ex.focus({preventScroll:true}); } })},'Antwort prüfen')));
   } else {
     foot.append(h('span',{class:'muted small'}, RUN.mode==='exam' ? 'Im Test gibt es kein Zurück.' : ''));
     foot.append(nextBtn);
@@ -722,6 +797,7 @@ function renderUnit(){
   if (RUN.mode==='train' && (u.type==='email'||u.type==='disc')) setUnitClock(UNIT_TIME[u.type], ()=>toast('Die Testzeit wäre jetzt abgelaufen. Du kannst in Ruhe fertig schreiben.'), true);
 }
 function renderSectionIntro(s){
+  RENDERED_AT = Date.now();
   const T = s.units.reduce((m,u)=>{ m[u.type]=(m[u.type]||0)+1; return m; },{});
   const time = s.key==='reading' ? '27 Minuten für 50 Fragen' : s.key==='listening' ? 'Jedes Audio läuft nur einmal. Danach hast du kurze, feste Antwortzeiten.' : s.key==='writing' ? 'Build a Sentence je 30 s, E-Mail 7 Min, Diskussion 10 Min' : 'Nachsprechen 8 bis 12 s pro Satz, Interview 45 s pro Antwort';
   const extra = s.key==='speaking' ? (DICT ? 'Dein Mikrofon wird beim Antworten mitgeschrieben. Der Browser fragt beim ersten Mal nach Erlaubnis.' : 'Spracheingabe ist hier nicht verfügbar. Sprich trotzdem laut (am besten mit Handy-Aufnahme) und tippe optional mit, was du gesagt hast.') :
@@ -731,7 +807,7 @@ function renderSectionIntro(s){
     h('h2',null, RUN.title.split(' · ')[0]+': '+SEC[s.key].name),
     h('ul',{style:'margin:0;padding-left:18px'}, Object.entries(T).map(([t,n])=>h('li',null, TYPES[t].name+' · '+n+'×'))),
     h('p',null,time), extra? h('p',{class:'muted'},extra):null,
-    h('div',null, h('button',{class:'btn primary', onclick:()=>{ RUN.showIntro=false; if (CLOCK.section) CLOCK.section.end = Date.now()+SECTION_TIME[s.key]*1000; renderUnit(); }}, 'Abschnitt starten'))));
+    h('div',null, h('button',{class:'btn primary', onclick:e=>{ if (e.detail>1) return; RUN.showIntro=false; CLOCK.section = SECTION_TIME[s.key] ? sectionClock(SECTION_TIME[s.key]) : null; renderUnit(); }}, 'Abschnitt starten'))));
 }
 
 /* ---------- shared MCQ ---------- */
@@ -775,6 +851,7 @@ function audioPlayer(lines, ctx, onDone){
   function setLine(i){ const v = lines[i] && lines[i].voice; sc.set('speaking', voices.indexOf(v)); }
   const tok = TOKEN;
   function start(){
+    if (ctx.mode==='exam' && r.audioDone) return;
     r.played = true; btn.disabled = true; stopB.hidden=false; sc.status.textContent='Läuft …';
     ttsSink.line = e => setLine(e.line|0);
     ttsSink.state = e => { if (e.state==='speaking') {} if (e.state==='idle') sc.set('idle'); };
@@ -784,7 +861,7 @@ function audioPlayer(lines, ctx, onDone){
       sc.set('idle');
       if (e && e.code==='stopped' && ctx.mode==='train'){ btn.disabled=false; stopB.hidden=true; sc.status.textContent='Gestoppt'; return; }
       if (e && e.code==='stopped') { done(); return; }
-      sc.status.textContent = e && e.code==='none' ? 'Keine Sprachausgabe verfügbar' : 'Audio nicht möglich ('+(e&&e.code)+')';
+      sc.status.textContent = e && e.code==='none' ? 'Keine Sprachausgabe verfügbar' : 'Audio nicht möglich';
       fallback.hidden=false; fallback.replaceChildren(h('div',{class:'directions'}, 'Audio ging nicht. Lies das Transkript stattdessen, die Fragen folgen darunter.'), transcriptEl(lines, true));
       done(true);
     });
@@ -838,19 +915,33 @@ RENDER.acad = (ctx) => {
     mcq(item.qs, resp, reveal));
 };
 
+/* the answers must not start below the sticky footer: bring the questions up if they do not fit */
+function revealQs(el){
+  if (!el.isConnected || !el.getBoundingClientRect) return;
+  const q = el.querySelector('.q') || el; const foot = document.querySelector('.foot'); const b = q.getBoundingClientRect();
+  if (b.bottom > window.innerHeight - (foot ? foot.offsetHeight+24 : 24)){ const bar = document.querySelector('.bar'); window.scrollTo(0, Math.max(0, window.scrollY + b.top - (bar ? bar.offsetHeight : 0) - 10)); }
+}
+/* scrolls just far enough that `el` (the recorder) is not covered by the sticky footer */
+function revealEl(el){
+  if (!el.isConnected || !el.getBoundingClientRect) return; const foot = document.querySelector('.foot');
+  const over = el.getBoundingClientRect().bottom - (window.innerHeight - (foot ? foot.offsetHeight : 0) - 70);
+  if (over>0) window.scrollBy(0, over);
+}
 function listeningUnit(ctx, lines, qs, label, sub){
   const {resp, reveal, mode} = ctx;
   const qWrap = h('div',{hidden: !(resp.audioDone || reveal) || null});
-  const showQs = () => { qWrap.hidden=false; qWrap.replaceChildren(mcq(qs, resp, reveal)); if (mode==='exam'){ const sec = UNIT_TIME[ctx.unit.type] * (ctx.unit.type==='ltalk'? 1 : 1); setUnitClock(sec, ()=>{ toast('Zeit abgelaufen'); nextUnit(); }); } };
+  let early = null;
+  const nextOn = on => { const nb = document.getElementById('nextBtn'); if (nb) nb.disabled = !on; };
+  const showQs = () => { if (early){ early.remove(); early=null; } if (mode==='exam') nextOn(true); setTimeout(()=>revealQs(qWrap),0); qWrap.hidden=false; qWrap.replaceChildren(mcq(qs, resp, reveal)); if (mode==='exam'){ const sec = UNIT_TIME[ctx.unit.type] * (ctx.unit.type==='ltalk'? 1 : 1); setUnitClock(sec, ()=>{ toast('Zeit abgelaufen'); nextUnit(); }); } };
   const ap = audioPlayer(lines, {mode, resp, label, sub}, ()=>{ if (qWrap.hidden) showQs(); });
   ctx.ownClock = true;
   const parts = [ap.el];
-  if (mode==='train' && !resp.audioDone && !reveal) parts.push(h('button',{class:'btn ghost small', style:'align-self:flex-start', onclick:(e)=>{ e.target.remove(); showQs(); }}, 'Fragen schon jetzt zeigen'));
+  if (mode==='train' && !resp.audioDone && !reveal) parts.push(early = h('button',{class:'btn ghost small', style:'align-self:flex-start', onclick:()=>showQs()}, 'Fragen schon jetzt zeigen'));
   parts.push(qWrap);
   if (resp.audioDone || reveal) qWrap.replaceChildren(mcq(qs, resp, reveal));
   if (reveal) parts.push(transcriptEl(lines));
-  if (mode==='exam' && !resp.played) ctx.afterMount = () => ap.autoStart();
-  if (mode==='exam' && resp.audioDone && !reveal) ctx.afterMount = () => setUnitClock(UNIT_TIME[ctx.unit.type], ()=>{ toast('Zeit abgelaufen'); nextUnit(); });
+  if (mode==='exam' && !resp.played) ctx.afterMount = () => { nextOn(false); ap.autoStart(); };
+  if (mode==='exam' && resp.audioDone && !reveal) ctx.afterMount = () => { revealQs(qWrap); setUnitClock(UNIT_TIME[ctx.unit.type], ()=>{ toast('Zeit abgelaufen'); nextUnit(); }); };
   return h('div',{class:'stack'}, parts);
 }
 RENDER.lcr = (ctx) => {
@@ -862,25 +953,37 @@ RENDER.lann  = (ctx) => { const it=ctx.item; return listeningUnit(ctx, [{text:it
 RENDER.ltalk = (ctx) => { const it=ctx.item; return listeningUnit(ctx, it.s.split(/(?<=\.)\s+(?=[A-Z])/).reduce((acc,sen)=>{ const last=acc[acc.length-1]; if (last && (last.text+' '+sen).length<600) last.text+=' '+sen; else acc.push({text:sen, voice:it.v}); return acc; },[]), it.qs, 'Academic Talk · '+it.setting, it.title); };
 
 function basChunks(it){ return it.extra!=null ? [...it.ans, it.extra] : [...it.ans]; }
+/* first shuffle of the tiles that does not already show the answer in the right order */
+function basTiles(it){
+  const idx = basChunks(it).map((_,i)=>i);
+  for (let n=0;n<20;n++){ const t = shuffleSeeded(idx, it.id+(n?'#'+n:'')); const a = t.filter(i=>i<it.ans.length); if (a.some((v,k)=>k && v<a[k-1])) return t; }
+  return idx.slice().reverse();
+}
+/* accepted orders: the model answer and, where the item lists them, other correct ones */
+const basOrders = it => [it.ans, ...(it.alt||[])];
 function basSentence(it){ const w=[]; if (it.pre) w.push(it.pre); it.ans.forEach((a,i)=>{ if (it.fix && it.fix[i]) w.push(it.fix[i]); w.push(a); }); return w.join(' ')+it.post; }
 RENDER.bas = (ctx) => {
   const {item, resp, reveal} = ctx;
   const chunks = basChunks(item);
-  resp.tiles ||= shuffleSeeded(chunks.map((_,i)=>i), item.id);
+  resp.tiles ||= basTiles(item);
   resp.slots ||= new Array(item.ans.length).fill(null);
   const box = h('div');
-  function draw(){
+  const mine = resp.slots.map(ti=>chunks[ti]);
+  const goal = basOrders(item).find(o=>o.every((x,i)=>x===mine[i])) || item.ans;
+  /* focus: tile index to continue from (keyboard), or null */
+  function draw(focus){
     box.replaceChildren();
     const slots = h('div',{class:'slots'}, item.pre? h('span',null,item.pre):null, resp.slots.map((ti,si)=>{
-      const s = h('button',{class:'slot'+(ti!=null?' filled':''), disabled:reveal||null, 'aria-label':'Feld '+(si+1), onclick:()=>{ if (ti!=null){ resp.slots[si]=null; draw(); } }}, ti!=null? chunks[ti] : '');
-      if (reveal) s.classList.add(chunks[ti]===item.ans[si] ? 'right':'wrong');
+      const s = h('button',{class:'slot'+(ti!=null?' filled':''), disabled:reveal||null, 'aria-label':'Feld '+(si+1), onclick:()=>{ if (ti!=null){ resp.slots[si]=null; draw(ti); } }}, ti!=null? chunks[ti] : '');
+      if (reveal) s.classList.add(chunks[ti]===goal[si] ? 'right':'wrong');
       return (item.fix && item.fix[si]) ? [h('span',null,item.fix[si]), s] : s;
     }), h('span',null,item.post));
     const used = new Set(resp.slots.filter(x=>x!=null));
-    const tiles = h('div',{class:'tiles'}, resp.tiles.map(ti=>h('button',{class:'tile', disabled:(used.has(ti)||reveal)||null, onclick:()=>{ const k=resp.slots.indexOf(null); if(k>=0){ resp.slots[k]=ti; draw(); } }}, chunks[ti])));
+    const tiles = h('div',{class:'tiles'}, resp.tiles.map(ti=>h('button',{class:'tile', 'data-t':ti, disabled:(used.has(ti)||reveal)||null, onclick:()=>{ const k=resp.slots.indexOf(null); if(k>=0){ resp.slots[k]=ti; draw(-1); } }}, chunks[ti])));
     box.append(h('div',{class:'chat'}, h('div',{class:'bubble'}, item.ctx), h('div',{class:'bubble me'}, slots)), tiles);
     if (!reveal) box.append(h('p',{class:'small muted', style:'margin-top:10px'}, 'Tippe die Bausteine in der richtigen Reihenfolge an. Ein Feld antippen nimmt den Baustein zurück.'));
-    if (reveal){ const ok = SCORE.bas(ctx.unit,resp).c===1; box.append(h('div',{class:'explain '+(ok?'good':'bad')}, h('b',null, ok?'Richtig. ':'Lösung: '), basSentence(item), item.extra!=null ? h('span',{class:'muted'},' · Nicht gebraucht: „'+item.extra+'“') : null)); }
+    if (reveal){ const ok = SCORE.bas(ctx.unit,resp).c===1; box.append(h('div',{class:'explain '+(ok?'good':'bad')}, h('b',null, ok?'Richtig. ':'Lösung: '), basSentence(item), item.alt ? h('span',{class:'muted'}, ' · Auch richtig: '+item.alt.map(a=>basSentence(Object.assign({}, item, {ans:a}))).join(' / ')) : null, item.extra!=null ? h('span',{class:'muted'},' · Nicht gebraucht: „'+item.extra+'“') : null)); }
+    if (focus!=null && !reveal){ const b = box.querySelector(focus>=0 ? `.tile[data-t="${focus}"]:not(:disabled)` : '.tile:not(:disabled)') || box.querySelector('.slot.filled'); if (b) b.focus({preventScroll:true}); }
   }
   draw();
   return h('div',{class:'panel'}, box);
@@ -892,7 +995,8 @@ function writingBox(ctx, minWords){
   const upd = () => { const n=wordCount(resp.text); wc.textContent = n+' Wörter' + (minWords? (n<minWords?' · mindestens '+minWords:' ✓') : ''); };
   const ta = h('textarea',{id:'ta-'+ctx.unit.id, spellcheck:'false', placeholder:'Write your response here …', oninput:e=>{ resp.text=e.target.value; upd(); }});
   ta.value = resp.text; upd();
-  ctx.afterMount = () => ta.focus({preventScroll:true});
+  if (resp.ai) ta.readOnly = true;   // the rating belongs to this text; a new try starts with "Nochmal"
+  ctx.afterMount = () => { if (!resp.ai) ta.focus({preventScroll:true}); };
   return h('div',{class:'stack-s'}, ta, h('div',{class:'row', style:'justify-content:space-between'}, wc, h('span',{class:'small muted'}, 'Rechtschreibprüfung ist wie im Test aus.')));
 }
 RENDER.email = (ctx) => {
@@ -923,19 +1027,19 @@ function taskDoneRow(){
   if (!RUN || RUN.mode!=='train') return null;
   const isLast = RUN.si===RUN.secs.length-1 && RUN.ui===RUN.secs[RUN.si].units.length-1;
   return h('div',{class:'row task-done'},
-    !isLast ? h('button',{class:'btn primary', onclick:()=>nextUnit()}, 'Nächste Aufgabe →') : null,
-    h('button',{class:'btn', onclick:()=>finishRun()}, isLast ? 'Training abschließen' : 'Hier aufhören'));
+    !isLast ? h('button',{class:'btn primary', onclick:once(()=>nextUnit())}, 'Nächste Aufgabe →') : null,
+    h('button',{class:'btn', onclick:once(()=>finishRun())}, isLast ? 'Training abschließen' : 'Hier aufhören'));
 }
 function micRecorder(opts){
   /* opts: seconds, onDone(text), mode; returns element. Uses dictation if available, else typed fallback. */
   const live = h('div',{class:'live'}); let finalTxt='', partial='';
-  const drawLive = () => { live.replaceChildren(finalTxt, partial? h('span',{class:'part'}, (finalTxt?' ':'')+partial):null); if(!finalTxt&&!partial) live.append(h('span',{class:'muted'}, DICT? 'Hier erscheint, was du sagst.' : '')); };
+  const drawLive = () => { live.replaceChildren(finalTxt); if (partial) live.append(h('span',{class:'part'}, (finalTxt?' ':'')+partial)); if(!finalTxt&&!partial) live.append(h('span',{class:'muted'}, DICT? 'Hier erscheint, was du sagst.' : '')); };
   const ring = h('div',{class:'ring'}, h('span',null, fmt(opts.seconds)));
-  let t0=0, iv=null, finished=false; const evts=[];
+  let t0=0, iv=null, lag=null, finished=false; const evts=[];
   const cue = h('div',{class:'mic-cue'}, DICT? 'Mikrofon antippen, dann auf das Signal warten.' : '');
-  const startTimer = () => { t0=Date.now(); cue.textContent='Jetzt sprechen'; cue.className='mic-cue go'; ring.classList.add('go'); beep(); iv=setInterval(()=>{ const el=(Date.now()-t0)/1000; const left=opts.seconds-el; ring.style.setProperty('--p', Math.min(100, el/opts.seconds*100)); ring.firstChild.textContent=fmt(left); if (left<=0) end(); },200); localTimers.push(iv); };
+  const startTimer = () => { t0=Date.now(); cue.textContent='Jetzt sprechen'; cue.className='mic-cue go'; ring.classList.add('go'); beep(); iv=setInterval(()=>{ const el=(Date.now()-t0)/1000; const left=opts.seconds-el; ring.style.setProperty('--p', Math.min(100, el/opts.seconds*100)); ring.firstChild.textContent=fmt(left); if (left<=0){ if (opts.typed){ clearInterval(iv); ring.classList.remove('go'); note.textContent='Zeit vorbei. Tippe jetzt, was du gesagt hast, oder klick auf „Fertig“.'; } else end(); } },200); localTimers.push(iv); };
   async function end(byUser){
-    if (finished) return; finished=true; clearInterval(iv); cue.textContent='Wird ausgewertet …'; cue.className='mic-cue';
+    if (finished) return; finished=true; clearInterval(iv); clearTimeout(lag); cue.textContent='Wird ausgewertet …'; cue.className='mic-cue';
     if (DICT && !opts.typed){
       ring.firstChild.textContent='…';
       await new Promise(r=>setTimeout(r, byUser? 250 : 600));            // short grace for the last words
@@ -949,24 +1053,27 @@ function micRecorder(opts){
       for (let i=1;i<evts.length;i++) if (evts[i]-evts[i-1]>2000) pauses++;
       m = {words: wordCount(text), secs: Math.round(el), wpm: Math.round(wordCount(text)/(el/60)), latency: Math.max(0, Math.round((evts[0]-t0-REC_LAG)/100)/10), pauses};
     }
-    opts.onDone(text, m);
+    opts.onDone(text, m, !!opts.typed);
   }
-  let ta=null;
+  let ta=null; const note = h('div',{class:'small muted'}, 'Ohne Spracheingabe: Starte die Zeit, sprich laut und tippe danach optional mit.');
+  const MIC_OFF = {not_granted:'Kein Zugriff auf das Mikrofon. Du kannst stattdessen tippen.', dismissed:'Kein Zugriff auf das Mikrofon. Du kannst stattdessen tippen.', no_microphone:'Kein Mikrofon gefunden. Du kannst stattdessen tippen.', network:'Die Spracherkennung ist gerade nicht erreichbar. Du kannst stattdessen tippen.'};
+  const micFail = code => { if (finished || opts.typed) return; toast(MIC_OFF[code] || 'Die Spracherkennung funktioniert hier nicht. Du kannst stattdessen tippen.'); switchToTyped(); };
   const box = h('div',{class:'stack-s'});
   if (DICT){
     const mic = h('button',{class:'mic', 'aria-label':'Aufnahme starten', svg:IC.speak});
     const stopBtn = h('button',{class:'btn small', hidden:true, onclick:()=>end(true)}, 'Fertig');
     mic.addEventListener('click', ()=>{
-      if (mic.disabled) return; mic.disabled=true; mic.classList.add('rec');
+      if (mic.disabled) return; mic.disabled=true; mic.classList.add('recording');
       dictSink.partial = t => { evts.push(Date.now()); partial=t; drawLive(); };
       dictSink.final = t => { evts.push(Date.now()); finalTxt=(finalTxt+' '+t).trim(); partial=''; drawLive(); };
-      dictSink.state = e => { if (e.state==='idle' && e.reason && e.reason!=='stopped' && !finished){ if (e.reason==='not_granted'||e.reason==='dismissed'){ toast('Kein Mikrofon-Zugriff. Tippe stattdessen.'); switchToTyped(); } } };
       ring.firstChild.textContent='…'; cue.textContent='Mikrofon startet …'; cue.className='mic-cue wait';
-      const go = () => { if (!t0 && !finished) startTimer(); };
-      const prevState = dictSink.state;
-      dictSink.state = e => { if (e.state==='listening') go(); prevState(e); };
-      DICT.start({language:'en'}).then(go).catch(err=>{ mic.classList.remove('rec'); toast(err && err.code==='not_granted' ? 'Mikrofon abgelehnt. Du kannst stattdessen tippen.' : 'Spracheingabe nicht möglich ('+(err&&err.code)+')'); switchToTyped(); });
-      setTimeout(go, 4000); stopBtn.hidden=false;
+      const go = () => { clearTimeout(lag); if (!t0 && !finished && !opts.typed && box.isConnected) startTimer(); };
+      dictSink.state = e => { if (e.state==='listening') go(); else if (e.reason && e.reason!=='stopped') micFail(e.reason); };
+      DICT.start({language:'en'}).then(go).catch(err=>micFail(err && err.code));
+      /* some browsers never report the start; while the permission question is open the time must not run */
+      const later = ms => { if (!t0 && !finished && !opts.typed) lag = setTimeout(go, ms); };
+      try{ navigator.permissions.query({name:'microphone'}).then(p=>later(p.state==='prompt' ? 20000 : 4000), ()=>later(4000)); }catch(e){ later(4000); }
+      stopBtn.hidden=false;
     });
     drawLive();
     box.append(h('div',{class:'row', style:'gap:18px'}, mic, ring, h('div',{class:'stack-s', style:'flex:1;min-width:180px'}, cue, h('div',{class:'small muted'}, opts.hint||'Mikrofon antippen und sprechen.'), stopBtn)), live);
@@ -974,11 +1081,13 @@ function micRecorder(opts){
     switchToTyped(true);
   }
   function switchToTyped(initial){
-    opts.typed = true;
+    opts.typed = true; clearTimeout(lag); clearInterval(iv); t0 = 0;
+    ring.classList.remove('go'); ring.style.setProperty('--p', 0); ring.firstChild.textContent = fmt(opts.seconds);
     box.replaceChildren();
     ta = h('textarea',{style:'min-height:90px', placeholder:'Sprich laut. Tippe danach, was du gesagt hast (optional, für die Auswertung).'});
+    ta.value = (finalTxt + (partial? ' '+partial:'')).trim(); finalTxt = partial = '';
     const go = h('button',{class:'btn small', onclick:()=>{ if (!t0) { startTimer(); go.textContent='Fertig'; } else end(); }}, 'Sprechzeit starten');
-    box.append(h('div',{class:'row', style:'gap:18px'}, ring, h('div',{class:'stack-s', style:'flex:1;min-width:180px'}, h('div',{class:'small muted'}, 'Ohne Spracheingabe: Starte die Zeit, sprich laut und tippe danach optional mit.'), go)), ta);
+    box.append(h('div',{class:'row', style:'gap:18px'}, ring, h('div',{class:'stack-s', style:'flex:1;min-width:180px'}, note, go)), ta);
   }
   return box;
 }
@@ -990,10 +1099,10 @@ RENDER.repeat = (ctx) => {
   out.append(h('div',{class:'panel scene'}, h('div',{svg:sceneSvg(item.id)}), h('div',{class:'stack-s'}, h('div',{class:'eyebrow'},'Szenario'), h('h3',null,item.scene), h('p',{class:'muted'}, item.desc))));
   const stage = h('div',{class:'panel stack'}); out.append(stage);
   function draw(){
-    stage.replaceChildren();
+    stage.replaceChildren(); RENDERED_AT = Date.now();
     if (resp.step>=total){
       const vals = resp.sc.filter(x=>x!=null); const avg = vals.length? vals.reduce((a,b)=>a+b,0)/vals.length : 0;
-      stage.append(h('h3',null,'Alle Sätze bearbeitet'), h('p',{class:'muted'}, mode==='train' ? (vals.length? `Durchschnitt ${avg.toFixed(1)} von 5.` : 'Keine Mitschrift, daher keine automatische Bewertung.') : 'Weiter zum nächsten Teil.'));
+      stage.append(h('h3',null,'Alle Sätze bearbeitet'), h('p',{class:'muted'}, mode==='train' ? (vals.length? `Durchschnitt ${de1(avg)} von 5.` : 'Keine Mitschrift, daher keine automatische Bewertung.') : 'Weiter zum nächsten Teil.'));
       if (mode==='train') stage.append(repeatReview(item, resp), taskDoneRow());
       setTimeout(()=>{ const nb=document.getElementById('nextBtn'); if(nb) nb.disabled=false; },0);
       return;
@@ -1004,19 +1113,22 @@ RENDER.repeat = (ctx) => {
     stage.append(sc.card);
     const area = h('div',{class:'stack-s'}); stage.append(area);
     const tok = TOKEN;
-    const listen = h('button',{class:'btn primary', onclick:()=>{
+    const listen = h('button',{class:'btn primary', onclick:once(()=>{
       listen.disabled=true; stopDict(); sc.set('speaking',0); sc.status.textContent='Hör genau zu …';
       play([{text:sen, voice:item.v}]).then(()=>{ if (alive(tok)) after(); }).catch(e=>{ if (!alive(tok)) return; sc.status.textContent='Audio nicht möglich'; area.prepend(h('div',{class:'directions'}, 'Lies den Satz einmal, dann sprich ihn auswendig nach: ', h('b',null,sen))); setTimeout(()=>{ const b=area.querySelector('.directions b'); if(b) b.textContent='(ausgeblendet)'; }, 4000); after(); });
-    }}, h('span',{svg:IC.play}), 'Satz anhören');
+    })}, h('span',{svg:IC.play}), 'Satz anhören');
     function after(){
       sc.set('idle'); sc.status.textContent='Jetzt nachsprechen ('+secs+' s)'; listen.hidden=true;
-      area.append(micRecorder({seconds:secs, hint:'Mikrofon antippen und den Satz genau wiederholen.', onDone:(text)=>{
+      area.append(micRecorder({seconds:secs, hint:'Mikrofon antippen und den Satz genau wiederholen.', onDone:(text, m, typed)=>{
         resp.tx[i]=text; const r = repeatScore(sen, text); resp.sc[i] = text? r.score : (resp.self && resp.self[i]!=null ? resp.self[i] : null);
+        /* spoken without speech recognition and nothing typed: rate it yourself; silence at the microphone scores 0 in a mock test */
+        (resp.ty ||= [])[i] = typed && !text ? 1 : 0; if (!text && !typed && mode==='exam') resp.sc[i] = 0;
         if (mode==='train'){
-          area.replaceChildren(h('div',{class:'explain '+(r.score>=4?'good':'bad')}, h('div',null,h('b',null,'Original: '), sen), h('div',{style:'margin-top:4px'}, h('b',null,'Erkannt: '), text||'(nichts)'), text? h('div',{class:'diff', style:'margin-top:6px'}, words(sen).map((w,k)=>h('span',{class:r.hit[k]?'hit':'miss'}, w)), ' ', h('span',{class:'pill'}, r.score+' / 5')) : selfRate(i)));
+          area.replaceChildren(h('div',{class:'explain '+(r.score>=4?'good':'bad')}, h('div',null,h('b',null,'Original: '), sen), h('div',{style:'margin-top:4px'}, h('b',null,'Erkannt: '), text||'(nichts)'), text? h('div',{style:'margin-top:6px'}, diffView(sen, r), h('span',{class:'pill'}, r.score+' / 5')) : selfRate(i)));
           area.append(h('div',null,h('button',{class:'btn primary', onclick:()=>{ resp.step++; draw(); }}, i<total-1?'Nächster Satz':'Abschließen')));
         } else { resp.step++; draw(); }
       }}));
+      revealEl(area);
     }
     function selfRate(k){
       resp.self ||= [];
@@ -1028,9 +1140,14 @@ RENDER.repeat = (ctx) => {
   draw();
   return out;
 };
+/* the sentence word by word (what was heard, what was not), plus words that were not in it */
+function diffView(sen, r){
+  const x = (r.extra||[]);
+  return [h('span',{class:'diff'}, words(sen).map((w,k)=>[h('span',{class:r.hit[k]?'hit':'miss'}, w), ' '])), x.length ? h('span',{class:'small muted'}, 'Zusätzlich gehört: '+x.join(', ')+' ') : null];
+}
 function repeatReview(item, resp){
   resp = {sc: resp.sc||[], tx: resp.tx||[]};
-  return h('div',{class:'stack-s'}, item.items.map((s,k)=>{ const r=repeatScore(s, resp.tx[k]||''); return h('div',{class:'small'}, h('span',{class:'pill '+(resp.sc[k]==null?'':(resp.sc[k]>=4?'good':resp.sc[k]>=2?'warn':'bad'))}, resp.sc[k]==null?'–':resp.sc[k]+'/5'), ' ', resp.tx[k]? h('span',{class:'diff'}, words(s).map((w,j)=>h('span',{class:r.hit[j]?'hit':'miss'},w))) : h('span',null,s, h('span',{class:'muted'},' (keine Mitschrift)'))); }));
+  return h('div',{class:'stack-s'}, item.items.map((s,k)=>{ const r=repeatScore(s, resp.tx[k]||''); return h('div',{class:'small'}, h('span',{class:'pill '+(resp.sc[k]==null?'':(resp.sc[k]>=4?'good':resp.sc[k]>=2?'warn':'bad'))}, resp.sc[k]==null?'–':resp.sc[k]+'/5'), ' ', resp.tx[k]? diffView(s, r) : h('span',null,s, h('span',{class:'muted'},' (keine Mitschrift)'))); }));
 }
 
 /* ---------- speaking: interview ---------- */
@@ -1062,10 +1179,10 @@ RENDER.interview = (ctx) => {
     const showQ = h('button',{class:'btn ghost small', hidden: mode!=='exam' || null, onclick:()=>{ qBox.hidden=false; showQ.remove(); }}, 'Frage als Text zeigen');
     stage.append(qBox, h('div',null,showQ));
     const area = h('div',{class:'stack-s'}); stage.append(area);
-    area.append(micRecorder({seconds:45, hint:'Mikrofon antippen und sofort antworten. 45 Sekunden.', onDone:(text, m)=>{
-      resp.tx[i]=text; resp.fl ||= []; resp.fl[i]=m;
+    area.append(micRecorder({seconds:45, hint:'Mikrofon antippen und sofort antworten. 45 Sekunden.', onDone:(text, m, typed)=>{
+      resp.tx[i]=text; resp.fl ||= []; resp.fl[i]=m; (resp.ty ||= [])[i] = typed && !text ? 1 : 0;
       if (mode==='train') { area.replaceChildren(h('div',{class:'explain'}, h('b',null,'Deine Antwort ('+wordCount(text)+' Wörter): '), text||'(keine Mitschrift)', m? h('div',{class:'small', style:'margin-top:6px'}, fluencyLine(m)) : null), h('div',null,h('button',{class:'btn primary', onclick:()=>{ resp.step++; if (resp.step<item.qs.length) ask(false); else draw(); }}, resp.step<item.qs.length-1?'Nächste Frage':'Interview beenden'))); }
-      else { resp.step++; if (resp.step<item.qs.length){ stopDict(); draw(); stage.querySelectorAll('.mic').forEach(m=>m.disabled=true); setTimeout(()=>{ if (VIEW==='run') ask(false); }, 900); } else draw(); }
+      else { resp.step++; if (resp.step<item.qs.length){ stopDict(); draw(); stage.querySelectorAll('.mic').forEach(m=>m.disabled=true); { const tok=TOKEN; setTimeout(()=>{ if (alive(tok)) ask(false); }, 900); } } else draw(); }
     }}));
   }
   function ask(withIntro){
@@ -1073,10 +1190,11 @@ RENDER.interview = (ctx) => {
     const lines = []; if (withIntro) lines.push({text:item.intro, voice:item.v}); lines.push({text:item.qs[resp.step], voice:item.v});
     sc.set('speaking',0); sc.status.textContent='Spricht …';
     const tok = TOKEN; stage.querySelectorAll('.mic').forEach(m=>m.disabled=true);
-    play(lines).then(()=>{ if (!alive(tok)) return; sc.set('idle'); sc.status.textContent='Du bist dran'; stage.querySelectorAll('.mic').forEach(m=>m.disabled=false); })
+    play(lines).then(()=>{ if (!alive(tok)) return; sc.set('idle'); sc.status.textContent='Du bist dran'; stage.querySelectorAll('.mic').forEach(m=>m.disabled=false); revealEl(stage); })
       .catch(()=>{ if (!alive(tok)) return; sc.set('idle'); sc.status.textContent='Audio nicht möglich, Frage steht als Text da'; const q=stage.querySelector('p[hidden]'); if(q) q.hidden=false; stage.querySelectorAll('.mic').forEach(m=>m.disabled=false); });
   }
-  ctx.afterMount = () => { const nb=document.getElementById('nextBtn'); if (nb && resp.step<item.qs.length) nb.disabled=true; };
+  ctx.afterMount = () => { const nb=document.getElementById('nextBtn'); if (nb && resp.step<item.qs.length) nb.disabled=true;
+    if (resp.step>=0 && resp.step<item.qs.length) ask(false); };   // resumed in the middle: the open question is asked again
   draw();
   return out;
 };
@@ -1085,7 +1203,7 @@ RENDER.interview = (ctx) => {
 const SCORE = {
   cw:(u,r)=>{ const B=cwBuild(byId('cw',u.id)); let c=0; B.toks.forEach(t=>{ if(t.miss!=null && (r.vals||[])[t.b] && r.vals[t.b].toLowerCase()===t.miss.toLowerCase()) c++; }); return {c, t:B.n}; },
   mcq:(qs,r)=>({c: qs.reduce((a,q,i)=>a+((r.ans||[])[i]===q.a?1:0),0), t:qs.length}),
-  bas:(u,r)=>{ const it=byId('bas',u.id); const ch=basChunks(it); const ok=(r.slots||[]).length===it.ans.length && r.slots.every((ti,i)=>ti!=null && ch[ti]===it.ans[i]); return {c:ok?1:0, t:1}; }
+  bas:(u,r)=>{ const it=byId('bas',u.id); const ch=basChunks(it); const ok=(r.slots||[]).length===it.ans.length && basOrders(it).some(o=>r.slots.every((ti,i)=>ti!=null && ch[ti]===o[i])); return {c:ok?1:0, t:1}; }
 };
 function objScore(u, r){
   const it = byId(u.type,u.id);
@@ -1155,6 +1273,7 @@ function recordStats(sync){
   RUN.secs.forEach((s,si)=>s.units.forEach((u,ui)=>{
     if (!(RUN.seen||{})[ukey(si,ui)] || RUN.recUnits[ukey(si,ui)]) return;
     if (!passed(si,ui)) return;
+    if (!byId(u.type,u.id)) return;
     if (!OBJ_TYPES.includes(u.type)){
       const r = RUN.resp[ukey(si,ui)] || {};
       const worked = (u.type==='email'||u.type==='disc') ? wordCount(r.text)>0 : u.type==='repeat' ? (r.step||0)>=byId('repeat',u.id).items.length : (r.step||0)>=byId('interview',u.id).qs.length;
@@ -1167,7 +1286,6 @@ function recordStats(sync){
     }
     const r = RUN.resp[ukey(si,ui)];
     if (RUN.mode==='train' && !(r && r.revealed)) return;
-    if (!byId(u.type,u.id)) return;
     RUN.recUnits[ukey(si,ui)] = 1;
     const sc = objScore(u, r||{});
     const st = stats[u.type] ||= {c:0,t:0}; st.c+=sc.c; st.t+=sc.t;
@@ -1184,7 +1302,7 @@ function recordStats(sync){
     }
   }));
   store.set('stats', stats); store.set('mistakes', mist.slice(-300)); store.set('skills', skills); store.set('wrongLog', recentWrong.slice(-120)); store.set('done', done);
-  if (RUN.mode==='exam' && RUN.finished){ try{ const res=computeResults(RUN); sess.bands={}; for (const k in res.sec) sess.bands[k]=res.sec[k].band; sess.overall=res.overall; }catch(e){} }
+  if (RUN.mode==='exam' && RUN.finished){ try{ const res=computeResults(RUN); sess.bands=bandsOf(res); sess.overall=res.overall; }catch(e){} }
   store.set('log', log.filter(x=>Object.keys(x.types).length || x.id===RUN.id).slice(-80));
   if (sync) syncSession(sess);
 }
@@ -1289,9 +1407,10 @@ async function loadClaudeFocus(){
 }
 document.addEventListener('visibilitychange', ()=>{ if (!document.hidden && VIEW==='home') fullSync(); });
 /* ---------- weakness ranking ---------- */
+const WEAK_BELOW = 0.85;   // from here on a question type no longer counts as a weakness
 function weaknesses(){
   const sk = store.get('skills', {});
-  return Object.entries(sk).filter(([k,v])=>v.t>=4).map(([k,v])=>{ const rec=v.recent.length? v.recent.reduce((a,b)=>a+b,0)/v.recent.length : v.c/v.t; return {skill:k, acc:rec, n:v.t}; }).sort((a,b)=>a.acc-b.acc);
+  return Object.entries(sk).filter(([k,v])=>v.t>=4).map(([k,v])=>{ const rec=v.recent.length? v.recent.reduce((a,b)=>a+b,0)/v.recent.length : v.c/v.t; return {skill:k, acc:rec, n:v.t}; }).filter(x=>x.acc<WEAK_BELOW).sort((a,b)=>a.acc-b.acc);
 }
 const SKILL_GEN = s => s.startsWith('cw-') ? 'cw' : s.startsWith('bas-') ? 'bas' : s.startsWith('lcr-') ? 'lcr' : s.startsWith('r-') ? (Math.random()<.5?'daily':'acad') : (Math.random()<.5?'lconv':'ltalk');
 const SKILL_FOCUS = {
@@ -1350,13 +1469,18 @@ const roundHalf = x => Math.round(x*2)/2;
 
 function computeResults(run){
   const out = {};
+  const exam = run.mode==='exam';
   run.secs.forEach((s,si)=>{
     const R = {c:0,t:0, parts:[], subj:[], incomplete:false};
+    if (exam && !sectionReached(run,si)){ R.unreached=true; R.band=null; out[s.key]=R; return; }
     s.units.forEach((u,ui)=>{
-      const r = run.resp[ukey(si,ui)] || {};
+      const r = run.resp[ukey(si,ui)] || {}; if (!byId(u.type,u.id)) return;
       if (['cw','daily','acad','lcr','lconv','lann','ltalk','bas'].includes(u.type)){ if (run.mode==='train' && !r.revealed) return; const sc=objScore(u,r); R.c+=sc.c; R.t+=sc.t; if(u.type==='bas'){ R.basC=(R.basC||0)+sc.c; R.basT=(R.basT||0)+sc.t; } }
-      if (u.type==='email'||u.type==='disc'||u.type==='interview') R.subj.push({u, r, score:r.score});
-      if (u.type==='repeat'){ const v=(r.sc||[]).filter(x=>x!=null); if (v.length) R.rep = v.reduce((a,b)=>a+b,0)/v.length; else R.incomplete=true; }
+      if (u.type==='email'||u.type==='disc'||u.type==='interview') R.subj.push({u, r, score: r.score!=null ? r.score : exam && notAnswered(u,r) ? 0 : null});
+      if (u.type==='repeat'){
+        const v = exam ? byId('repeat',u.id).items.map((_,k)=>(r.sc||[])[k]!=null ? r.sc[k] : (r.ty||[])[k] ? null : 0).filter(x=>x!=null) : (r.sc||[]).filter(x=>x!=null);
+        if (exam && v.length<byId('repeat',u.id).items.length) R.incomplete=true;
+        if (v.length) R.rep = v.reduce((a,b)=>a+b,0)/v.length; else R.incomplete=true; }
     });
     let band=null;
     if (s.key==='reading'||s.key==='listening'){ band = R.t? pctBand(R.c/R.t) : null; }
@@ -1373,14 +1497,32 @@ function computeResults(run){
     R.band=band; out[s.key]=R;
   });
   const bs = Object.values(out).map(x=>x.band).filter(x=>x!=null);
-  const overall = bs.length ? roundHalf(bs.reduce((a,b)=>a+b,0)/bs.length) : null;
-  return {sec:out, overall, full: Object.keys(out).length===4};
+  const avg = bs.length ? roundHalf(bs.reduce((a,b)=>a+b,0)/bs.length) : null;
+  const full = bs.length===4;   // an overall band needs all four parts
+  return {sec:out, overall: full ? avg : null, avg, parts: bs.length, full, prov: Object.values(out).some(x=>x.incomplete)};
+}
+/* a part of the mock test counts once its first task was opened */
+function sectionReached(run, si){ return !run.seen || run.secs[si].units.some((_,ui)=>run.seen[ukey(si,ui)]); }
+/* nothing written or said at all (spoken without speech recognition does not count as empty) */
+function notAnswered(u, r){ return u.type==='interview' ? !(r.tx||[]).some(Boolean) && !(r.ty||[]).some(Boolean) : !wordCount(r.text); }
+function bandsOf(res){ const b={}; for (const k in res.sec) b[k]=res.sec[k].band; return b; }
+/* a grade that arrives after the test is over: update the stored result, the history and the session log */
+function persistExam(run){
+  if (!run || run.mode!=='exam' || !run.finished || run.secs.some(s=>s.units.some(u=>!byId(u.type,u.id)))) return;
+  const res = computeResults(run); run.bands = bandsOf(res); run.overall = res.overall; saveResult(run); saveHistory(res, run);
+  const log = store.get('log', []); const x = log.find(y=>y.id===run.id); if (x){ x.bands = run.bands; x.overall = run.overall; store.set('log', log); syncSession(x); }
+}
+/* write the rated answer into the copy of the run that is stored (finished mock test or paused run) */
+function patchStored(runId, u, r){
+  const put = run => { let hit=false; run.secs.forEach((s,si)=>s.units.forEach((v,ui)=>{ if (v.type===u.type && v.id===u.id){ run.resp[ukey(si,ui)] = JSON.parse(JSON.stringify(r)); hit=true; } })); return hit; };
+  const res = store.get('results', {})[runId]; if (res && put(res)) persistExam(res);
+  const runs = store.get('runs', {}); if (runs[runId] && put(runs[runId])) store.set('runs', runs);
 }
 
 /* ---------- AI + self scoring ---------- */
 function fluencyLine(m){
   const tag = m.wpm>=110?'good': m.wpm>=85?'warn':'bad';
-  return [h('span',{class:'pill '+tag}, m.wpm+' Wörter/Min'), ' ', h('span',{class:'muted'}, `Start nach ${m.latency} s · ${m.pauses} Pausen über 2 s · Ziel: 110 bis 150 Wörter/Min, sofort starten`)];
+  return [h('span',{class:'pill '+tag}, m.wpm+' Wörter/Min'), ' ', h('span',{class:'muted'}, `Start nach ${String(m.latency).replace('.',',')} s · ${plural(m.pauses,'Pause','Pausen')} über 2 s · Ziel: 110 bis 150 Wörter/Min, sofort starten`)];
 }
 function fluencyCap(fl){
   const ms = (fl||[]).filter(Boolean); if (!ms.length) return {cap:5, note:''};
@@ -1389,7 +1531,7 @@ function fluencyCap(fl){
   if (wpm<70){ cap=Math.min(cap,3); why.push('sehr langsames Sprechtempo'); } else if (wpm<95){ cap=Math.min(cap,4); why.push('eher langsames Sprechtempo'); }
   if (pauses>=3){ cap=Math.min(cap,3); why.push('viele lange Pausen'); }
   if (lat>4){ cap=Math.min(cap,4); why.push('später Start'); }
-  return {cap, note: why.length? 'Wegen '+why.join(', ')+' höchstens '+cap+' Punkte.' : '', wpm:Math.round(wpm), pauses:Math.round(pauses*10)/10, lat:Math.round(lat*10)/10};
+  return {cap, note: why.length? 'Höchstens '+cap+' Punkte: '+why.join(', ')+'.' : '', wpm:Math.round(wpm), pauses:Math.round(pauses*10)/10, lat:Math.round(lat*10)/10};
 }
 const RUBRIC = {
   email:['0: leer, themenfremd, aus der Aufgabe kopiert oder sinnlos','1: erfolglos – kurze, unverbundene Phrasen, schwere Fehler, kaum Ausführung','2: überwiegend erfolglos – etwas zusammenhängende Sprache, aber Fehler häufen sich, wenig Ausführung','3: teilweise erfolgreich – Aufgabe im Großen erfüllt, etwas Ausführung, spürbare Fehler in Satzbau, Wortschatz oder Ton','4: im Wesentlichen erfolgreich – angemessene Ausführung, Ton meist passend, wenige Fehler','5: voll erfolgreich – klar und wirksam, gut ausgeführt, durchgehend passender Ton, variierte präzise Sprache, kaum Fehler außer Tippfehlern'],
@@ -1440,23 +1582,27 @@ Write all feedback in German, addressing the candidate as "du".${focusLine()}
 ${ISSUE_SPEC}
 Reply with only JSON like {"issues":[{"cat":"fluency","quote":"…","fix":"…"}],"scores":[4,3,4,5],"score":4,"summary":"...","strengths":["..."],"improvements":["..."],"corrections":[{"original":"...","better":"..."}],"model":"an improved English example answer for the weakest question (max 80 words)"} Keep it compact: at most 3 strengths, 4 improvements, 5 corrections and 6 issues. The model text must itself be a score-5 example and must not show any weakness you criticize: vary sentence openings (no two consecutive sentences and no two paragraphs may start with the same word, and at most one paragraph may start with \"I\"), vary vocabulary and sentence structure, and keep the candidate's own ideas where possible. Before answering, check the model text against your own improvement points and rewrite it if it breaks any of them.`;
 }
-async function runAI(kind, u, r){
+async function runAI(kind, u, r, focus){
   const it = byId(u.type,u.id);
   let res;
   try { res = await SAMPLE.json(aiPrompt(kind, it, r), {modelTier:'default'}); }
   catch(e){ if (e && e.code==='invalid_json' && e.text){ const m = String(e.text).match(/\{[\s\S]*/); try{ res = JSON.parse(m[0].replace(/,\s*"model"[\s\S]*$/, '}')); }catch(_){ throw e; } } else throw e; }
+  if (Array.isArray(res) && res.length===1) res = res[0];
+  const list = v => (Array.isArray(v) ? v : typeof v==='string' && v.trim() ? [v] : []).filter(x=>x!=null && x!=='');
+  const txt = x => typeof x==='string' ? x : x && typeof x==='object' ? String(x.text||x.point||Object.values(x).filter(y=>typeof y==='string')[0]||'') : String(x);
   if (res && typeof res.score==='string') res.score = parseFloat(res.score);
   if (!res || typeof res.score!=='number' || isNaN(res.score)) throw {code:'invalid_json'};
-  r.ai = {score: Math.max(0,Math.min(5, Math.round(res.score*2)/2)), summary:String(res.summary||''), strengths:(res.strengths||[]).map(String).slice(0,5), improvements:(res.improvements||[]).map(String).slice(0,6), corrections:(res.corrections||[]).slice(0,8).map(c=>({o:String(c.original||''), b:String(c.better||'')})), model:String(res.model||''), scores: Array.isArray(res.scores)? res.scores.map(Number):null, issues:(Array.isArray(res.issues)? res.issues:[]).filter(x=>x && W_CATS[x.cat]).slice(0,8).map(x=>({cat:x.cat, quote:String(x.quote||'').slice(0,160), fix:String(x.fix||'').slice(0,200)}))};
+  r.ai = {score: Math.max(0,Math.min(5, Math.round(res.score*2)/2)), summary:String(res.summary||''), strengths:list(res.strengths).map(txt).filter(Boolean).slice(0,5), improvements:list(res.improvements).map(txt).filter(Boolean).slice(0,6), corrections:list(res.corrections).filter(c=>typeof c==='object' && (c.original||c.better)).slice(0,8).map(c=>({o:String(c.original||''), b:String(c.better||'')})), model:String(res.model||''), scores: Array.isArray(res.scores) && res.scores.length && res.scores.every(x=>x!=null && !isNaN(Number(x)))? res.scores.map(Number):null, issues:list(res.issues).filter(x=>x && W_CATS[x.cat]).slice(0,8).map(x=>({cat:x.cat, quote:String(x.quote||'').slice(0,160), fix:String(x.fix||'').slice(0,200)}))};
   r.score = r.ai.score; r.src='ai';
   if (kind==='interview'){ const fc = fluencyCap(r.fl); r.ai.flu = fc; if (r.score>fc.cap){ r.ai.capped = r.score; r.score = fc.cap; r.ai.score = fc.cap; } }
 }
 const band5 = v => v==null ? null : pctBand(Math.max(0,Math.min(1,v/5)));
-const sc5 = v => v+' / 5 · ≈ Band '+band5(v).toFixed(1);
+const num = v => String(v).replace('.',',');
+const sc5 = v => num(Math.round(v*10)/10)+' / 5 · ≈ Band '+de1(band5(v));
 function aiView(ai){
   return h('div',{class:'ai stack-s'},
-    h('div',{class:'row'}, h('span',{class:'pill good'}, 'KI-Bewertung '+sc5(ai.score)), ai.scores? h('span',{class:'small muted'}, 'pro Frage: '+ai.scores.join(' · ')):null),
-    ai.flu && ai.flu.wpm ? h('p',{class:'small'}, h('b',null,'Flüssigkeit: '), `Ø ${ai.flu.wpm} Wörter/Min, Ø ${ai.flu.pauses} lange Pausen, Start nach Ø ${ai.flu.lat} s. `, ai.capped!=null ? h('span',{style:'color:var(--bad)'}, `KI-Note ${ai.capped} auf ${ai.score} gesenkt. ${ai.flu.note}`) : '') : null,
+    h('div',{class:'row'}, h('span',{class:'pill good'}, 'KI-Bewertung '+sc5(ai.score)), ai.scores? h('span',{class:'small muted'}, 'pro Frage: '+ai.scores.map(num).join(' · ')):null),
+    ai.flu && ai.flu.wpm ? h('p',{class:'small'}, h('b',null,'Flüssigkeit: '), `Ø ${ai.flu.wpm} Wörter/Min, Ø ${num(ai.flu.pauses)} lange Pausen, Start nach Ø ${num(ai.flu.lat)} s. `, ai.capped!=null ? h('span',{style:'color:var(--bad)'}, `KI-Note ${num(ai.capped)} auf ${num(ai.score)} gesenkt. ${ai.flu.note}`) : '') : null,
     ai.flu ? h('p',{class:'small muted'}, 'Aussprache und Betonung kann die Seite nicht hören. Die Spracherkennung glättet außerdem kleine Fehler, die echte Note kann also niedriger liegen.') : null,
     ai.summary? h('p',null,ai.summary):null,
     ai.strengths.length? h('div',null,h('b',null,'Stärken'), h('ul',null, ai.strengths.map(s=>h('li',null,s)))):null,
@@ -1465,34 +1611,50 @@ function aiView(ai){
     ai.corrections.length? h('div',null,h('b',null,'Korrekturen'), h('ul',null, ai.corrections.map(c=>h('li',null, h('span',{style:'text-decoration:line-through;color:var(--bad)'}, c.o), ' → ', h('span',{style:'color:var(--good)'}, c.b))))):null,
     ai.model? h('details',null, h('summary',null,'Verbesserte Beispielversion'), h('p',{style:'margin-top:8px;white-space:pre-line'}, ai.model)):null);
 }
+const PENDING = new Map();   // attempt key -> running AI rating, survives leaving and re-opening the page
+const aiFail = code => code==='rate_limited' ? 'Gerade zu viele Anfragen. Versuch es in einer Minute nochmal.' : 'Die Bewertung hat nicht geklappt. Versuch es bitte nochmal.';
 function scoringBlock(kind, u, r, onChangeOrig, attemptKey){
-  const onChange = () => { const d=store.get('done',{}); const k=u.type+':'+u.id; if (r.score!=null){ d[k]=Object.assign(d[k]||{d:Date.now()}, {score:r.score}); store.set('done',d); }
-    const key = attemptKey || (RUN ? attemptKeyOf(RUN.id, u) : null);
-    if (key){ const a = store.get('attempts',[]).find(x=>x.key===key); const rec = a ? Object.assign({}, a, {resp: JSON.parse(JSON.stringify(r)), score: r.score, ai: r.ai||null}) : (RUN ? attemptFromRun(u, r) : null); if (rec) saveAttempt(rec); if (r.ai && r.ai.issues) recordPatterns(key, kind, r.ai.issues); }
-    pushProfile(); onChangeOrig(); };
+  /* the rating may arrive after the learner has left: remember the run it belongs to */
+  const run = RUN; const key = attemptKey || (run ? attemptKeyOf(run.id, u) : null);
+  const save = () => { const d=store.get('done',{}); const k=u.type+':'+u.id; if (r.score!=null){ d[k]=Object.assign(d[k]||{d:Date.now()}, {score:r.score}); store.set('done',d); }
+    if (key){ const a = store.get('attempts',[]).find(x=>x.key===key); const rec = a ? Object.assign({}, a, {resp: JSON.parse(JSON.stringify(r)), score: r.score, ai: r.ai||null}) : (run ? attemptFromRun(u, r, null, run) : null); if (rec) saveAttempt(rec); if (r.ai && r.ai.issues) recordPatterns(key, kind, r.ai.issues);
+      const runId = (a && a.run) || (run && run.id); if (runId) patchStored(runId, u, r); }
+    pushProfile(); };
   const box = h('div',{class:'stack-s'});
+  const show = () => { draw(); if (box.isConnected) onChangeOrig(); };
   function draw(){
     box.replaceChildren();
     const empty = kind==='interview' ? !(r.tx||[]).some(Boolean) : !wordCount(r.text);
+    const wait = key && PENDING.get(key);
     if (r.ai) box.append(aiView(r.ai));
     if (SAMPLE && !AI_OFF && !r.ai){
-      const b = h('button',{class:'btn primary small', disabled: empty || null, onclick:async()=>{
-        b.disabled=true; b.textContent='Wird bewertet …';
-        try{ await runAI(kind,u,r); onChange(); draw(); }
-        catch(e){ b.disabled=false; b.textContent='Mit KI bewerten';
-          if (e && e.code==='not_granted'){ AI_OFF=true; toast('KI-Bewertung ist für diese Seite ausgeschaltet. Nutze die Selbsteinschätzung.'); draw(); }
-          else if (e && e.code==='rate_limited') toast('Gerade zu viele Anfragen. Versuch es in einer Minute nochmal.');
-          else toast('Bewertung fehlgeschlagen ('+((e&&e.code)||'unbekannt')+'). Bitte nochmal versuchen.'); }
-      }}, 'Mit KI bewerten');
+      const b = h('button',{class:'btn primary small', disabled: empty || wait || null, onclick:async()=>{
+        if (b.disabled) return; b.disabled=true; b.textContent='Wird bewertet …';
+        const job = runAI(kind,u,r,run ? run.focus : null).then(()=>{ if (key) PENDING.delete(key); save(); return r; }, e=>{ if (key) PENDING.delete(key); throw e; });
+        if (key) PENDING.set(key, job);
+        try{ await job; show(); }
+        catch(e){
+          const code = e && e.code;
+          if (code==='not_granted') AI_OFF=true;
+          if (box.isConnected) toast(code==='not_granted' ? 'Die KI-Bewertung ist gerade ausgeschaltet. Nutze die Selbsteinschätzung.' : aiFail(code)); else window.__PREPVIO_AI_MSG = null;
+          draw(); }
+      }}, wait ? 'Wird bewertet …' : 'Mit KI bewerten');
+      if (wait) wait.then(src=>{ if (src!==r) Object.assign(r, {ai:src.ai, score:src.score, src:src.src}); show(); }, ()=>draw());
       box.append(h('div',{class:'row'}, b, h('span',{class:'small muted'}, empty? 'Keine Antwort vorhanden.' : 'Feedback auf Deutsch. Raster 0 bis 5 wie bei ETS, daneben das ungefähre Band 1 bis 6.')));
     }
-    if (!r.ai){
+    if (!r.ai && !wait){
       box.append(h('div',{class:'small muted'}, SAMPLE && !AI_OFF ? 'Oder selbst einschätzen:' : 'Selbst einschätzen nach Raster:'));
-      box.append(h('div',{class:'rubric'}, [0,1,2,3,4,5].map(v=>h('button',{class:'btn small', 'aria-pressed':String(r.score===v), title:RUBRIC[kind][v], onclick:()=>{ r.score=v; r.src='self'; onChange(); draw(); }}, String(v)))));
+      box.append(h('div',{class:'rubric'}, [0,1,2,3,4,5].map(v=>h('button',{class:'btn small', 'aria-pressed':String(r.score===v), title:RUBRIC[kind][v], onclick:()=>{ r.score=v; r.src='self'; save(); show(); }}, String(v)))));
       box.append(h('details',null, h('summary',{class:'small'},'Bewertungsraster'), h('ul',{class:'small', style:'margin:8px 0 0;padding-left:18px'}, RUBRIC[kind].map(x=>h('li',null,x)))));
     }
   }
   draw(); return box;
+}
+/* sentences spoken without speech recognition: rate them after the mock test */
+function repeatRating(u, r, onDone){
+  const it = byId('repeat',u.id); const run = RUN;
+  return h('div',{class:'stack-s'}, it.items.map((s,k)=> !(r.ty||[])[k] ? null : h('div',{class:'stack-s'}, h('div',{class:'small'}, s),
+    h('div',{class:'rubric'}, [0,1,2,3,4,5].map(v=>h('button',{class:'btn small', 'aria-pressed':String((r.sc||[])[k]===v), title:RUBRIC.repeat[v], onclick:()=>{ (r.sc ||= [])[k]=v; saveAttempt(attemptFromRun(u, r, null, run)); persistExam(run); onDone(); }}, String(v)))))));
 }
 
 /* ================= RESULTS ================= */
@@ -1506,46 +1668,64 @@ function renderResults(){
   const tiles = h('div',{class:'bands'});
   for (const k of ['reading','listening','writing','speaking']){
     const R = res.sec[k];
-    if (!R){ tiles.append(h('div',{class:'bandtile'}, h('span',{class:'eyebrow sec-'+k}, SEC[k].name), h('span',{class:'v muted'},'–'), h('span',{class:'small muted'},'nicht bearbeitet'))); continue; }
-    const sub = (k==='reading'||k==='listening') ? `${R.c} / ${R.t} richtig` : (R.incomplete ? 'Bewertung unvollständig' : 'mit Bewertung');
-    tiles.append(h('div',{class:'bandtile sec-'+k}, h('span',{class:'eyebrow', style:'color:inherit'}, SEC[k].name), h('span',{class:'v', style:'color:var(--ink)'}, R.band!=null? R.band.toFixed(1):'–'), h('span',{class:'small muted'}, sub), R.band? h('div',{class:'meter'}, h('i',{style:`width:${R.band/6*100}%`})):null));
+    if (!R || R.unreached){ tiles.append(h('div',{class:'bandtile'}, h('span',{class:'eyebrow sec-'+k}, SEC[k].name), h('span',{class:'v muted'},'–'), h('span',{class:'small muted'},'nicht bearbeitet'))); continue; }
+    const sub = (k==='reading'||k==='listening') ? `${R.c} / ${R.t} richtig` : (R.incomplete ? (R.band!=null ? 'vorläufig, Bewertung fehlt noch' : 'Bewertung fehlt noch') : 'mit Bewertung');
+    tiles.append(h('div',{class:'bandtile sec-'+k}, h('span',{class:'eyebrow', style:'color:inherit'}, SEC[k].name), h('span',{class:'v', style:'color:var(--ink)'}, de1(R.band)), h('span',{class:'small muted'}, sub), R.band? h('div',{class:'meter'}, h('i',{style:`width:${R.band/6*100}%`})):null));
   }
-  tiles.append(h('div',{class:'bandtile overall'}, h('span',{class:'eyebrow', style:'color:inherit'}, res.full?'Gesamt':'Durchschnitt'), h('span',{class:'v'}, res.overall!=null? res.overall.toFixed(1):'–'), h('span',{class:'small muted'}, res.overall!=null? `${CEFR(res.overall)} · ≈ ${CONC[res.overall]} (0–120)` : '')));
+  /* one part alone is no overall result */
+  if (res.parts>1) tiles.append(h('div',{class:'bandtile overall'}, h('span',{class:'eyebrow', style:'color:inherit'}, (res.full?'Gesamt':'Durchschnitt')+(res.prov?' (vorläufig)':'')), h('span',{class:'v'}, de1(res.avg)), h('span',{class:'small muted'}, res.full ? `${CEFR(res.avg)} · ≈ ${CONC[res.avg]} (0–120)` : `aus ${res.parts} von 4 Teilen`)));
   wrap.append(tiles);
-  wrap.append(h('p',{class:'small muted'},'Geschätzte Bänder aus dem Anteil richtiger Antworten bzw. der 0–5-Bewertungen. Der echte Test ist adaptiv und anders gewichtet, rechne mit ±0,5 Band. '+(res.full?'':'Gesamtwert nur aus den bearbeiteten Abschnitten.')));
+  wrap.append(h('p',{class:'small muted'},'Geschätzte Bänder aus dem Anteil richtiger Antworten bzw. der 0–5-Bewertungen. Der echte Test ist adaptiv und anders gewichtet, rechne mit ±0,5 Band. '+(res.full?'':'Ein Gesamtband gibt es erst, wenn du alle vier Teile gemacht hast.')+(res.prov?' Vorläufig heißt: Dir fehlt noch eine Bewertung unten.':'')));
+  { const br = briefing(RUN); if (br) wrap.append(br); }
 
   // subjective scoring
-  const subj = []; RUN.secs.forEach((s,si)=>s.units.forEach((u,ui)=>{ if (['email','disc','interview'].includes(u.type)) subj.push({u, r:RUN.resp[ukey(si,ui)]||(RUN.resp[ukey(si,ui)]={})}); }));
+  const subj = []; RUN.secs.forEach((s,si)=>sectionReached(RUN,si) && s.units.forEach((u,ui)=>{ if (['email','disc','interview'].includes(u.type) || (u.type==='repeat' && ((RUN.resp[ukey(si,ui)]||{}).ty||[]).some(Boolean))) subj.push({u, r:RUN.resp[ukey(si,ui)]||(RUN.resp[ukey(si,ui)]={})}); }));
   if (subj.length){
     wrap.append(h('h2',{style:'margin-top:16px'},'Writing und Speaking bewerten'));
     for (const {u,r} of subj){
-      const it = byId(u.type,u.id);
+      const it = byId(u.type,u.id); const again = ()=>{ const y=window.scrollY; renderResults(); window.scrollTo(0,y); };
+      if (u.type==='repeat'){ wrap.append(h('div',{class:'panel stack-s'}, h('h3',null, TYPES.repeat.name), h('p',{class:'small muted'}, 'Diese Sätze hast du ohne Mitschrift gesprochen. Wie genau war dein Nachsprechen?'), repeatRating(u, r, again))); continue; }
       const answer = u.type==='interview'
         ? h('div',{class:'stack-s'}, it.qs.map((q,i)=>h('div',{class:'small'}, h('b',null,q), h('div',null,(r.tx||[])[i]||h('span',{class:'muted'},'(keine Mitschrift)')))))
         : h('div',{class:'transcript', style:'white-space:pre-wrap'}, r.text||h('span',{class:'muted'},'(leer)'), h('div',{class:'wc', style:'margin-top:6px'}, wordCount(r.text)+' Wörter'));
-      wrap.append(h('div',{class:'panel stack-s'}, h('div',{class:'row', style:'justify-content:space-between'}, h('h3',null, TYPES[u.type].name), r.score!=null? h('span',{class:'pill'}, sc5(r.score)+' · '+(r.src==='ai'?'KI':'selbst')):h('span',{class:'pill warn'},'offen')),
-        answer, scoringBlock(u.type, u, r, ()=>{ const y=window.scrollY; renderResults(); window.scrollTo(0,y); })));
+      wrap.append(h('div',{class:'panel stack-s'}, h('div',{class:'row', style:'justify-content:space-between'}, h('h3',null, TYPES[u.type].name), r.score!=null? h('span',{class:'pill'}, sc5(r.score)+' · '+(r.src==='ai'?'KI':'selbst')): notAnswered(u,r) ? h('span',{class:'pill bad'},'nicht beantwortet, 0 Punkte') : h('span',{class:'pill warn'},'offen')),
+        answer, notAnswered(u,r) ? null : scoringBlock(u.type, u, r, again)));
     }
   }
 
   // review
   wrap.append(h('h2',{style:'margin-top:16px'},'Alle Aufgaben mit Lösungen'));
   RUN.secs.forEach((s,si)=>{
+    if (!sectionReached(RUN,si)) return;
     const det = h('details',null, h('summary',null, SEC[s.key].name+(res.sec[s.key].t? ` · ${res.sec[s.key].c}/${res.sec[s.key].t}` : '')));
     const body = h('div',{class:'stack', style:'margin-top:12px'});
     s.units.forEach((u,ui)=>body.append(reviewUnit(u, RUN.resp[ukey(si,ui)]||{})));
     det.append(body); wrap.append(det);
   });
-  wrap.append(h('div',{class:'row', style:'margin-top:12px'}, h('button',{class:'btn primary', onclick:()=>goHome(true)},'Zur Startseite'), weakest(res)));
+  wrap.append(h('div',{class:'row', style:'margin-top:12px'}, h('button',{class:'btn primary', onclick:()=>goHome(true)},'Zum Hauptmenü'), weakest(res)));
   APP.append(wrap);
+}
+/* briefing: which question types cost the most points in this test */
+function briefing(run){
+  const by = {};
+  run.secs.forEach((s,si)=>{ if (!sectionReached(run,si)) return; s.units.forEach((u,ui)=>{ if (!OBJ_TYPES.includes(u.type)) return;
+    for (const a of attemptsOf(u, run.resp[ukey(si,ui)]||{})){ const x = by[a.skill] ||= {skill:a.skill, c:0, t:0}; x.t++; if (a.ok) x.c++; } }); });
+  /* gaps are tagged by the kind of mistake, so a share of correct answers makes no sense there */
+  const list = Object.values(by).filter(x=>x.c<x.t).sort((a,b)=>(b.t-b.c)-(a.t-a.c) || a.c/a.t-b.c/b.t).slice(0,6);
+  if (!Object.keys(by).length) return null;
+  if (!list.length) return h('div',{class:'panel stack-s'}, h('b',null,'Dein Briefing'), h('p',null,'Alle Fragen richtig. Stark.'));
+  const lost = x => x.t-x.c;
+  return h('div',{class:'panel stack-s briefing'}, h('h2',null,'Dein Briefing: die teuersten Fragetypen'),
+    h('p',{class:'small muted'}, 'So viele Punkte hast du je Fragetyp in Reading, Listening und Build a Sentence verloren. Oben steht, was dir am meisten bringt.'),
+    list.map(x=>h('div',{class:'brief-row'}, h('span',null, SKILL_DE[x.skill]||x.skill), h('div',{class:'meter'}, h('i',{style:`width:${Math.round(lost(x)/lost(list[0])*100)}%`})), h('b',null, '−'+plural(lost(x),'Punkt','Punkte')), h('span',{class:'small muted'}, x.skill.startsWith('cw-') ? '' : `${x.c} von ${x.t} richtig`))));
 }
 function weakest(res){
   // find weakest objective type to suggest training
   const stats={};
-  RUN.secs.forEach((s,si)=>s.units.forEach((u,ui)=>{ if (['email','disc','interview','repeat'].includes(u.type)) return; const sc=objScore(u,RUN.resp[ukey(si,ui)]||{}); stats[u.type]=stats[u.type]||{c:0,t:0}; stats[u.type].c+=sc.c; stats[u.type].t+=sc.t; }));
+  RUN.secs.forEach((s,si)=>sectionReached(RUN,si) && s.units.forEach((u,ui)=>{ if (['email','disc','interview','repeat'].includes(u.type)) return; const sc=objScore(u,RUN.resp[ukey(si,ui)]||{}); stats[u.type]=stats[u.type]||{c:0,t:0}; stats[u.type].c+=sc.c; stats[u.type].t+=sc.t; }));
   const arr = Object.entries(stats).filter(([,v])=>v.t).sort((a,b)=>a[1].c/a[1].t-b[1].c/b[1].t);
-  if (!arr.length) return null; const [t,v]=arr[0];
-  return h('button',{class:'btn', onclick:()=>startRun(buildTrain(t))}, 'Schwächster Typ trainieren: '+TYPES[t].name+' ('+Math.round(v.c/v.t*100)+' %)');
+  if (!arr.length || arr[0][1].c===arr[0][1].t) return null; const [t,v]=arr[0];
+  return h('button',{class:'btn', onclick:()=>startRun(buildTrain(t))}, 'Schwächsten Typ trainieren: '+TYPES[t].name+' ('+Math.round(v.c/v.t*100)+' %)');
 }
 function reviewUnit(u, r){
   const it = byId(u.type,u.id); const T=TYPES[u.type];
@@ -1568,7 +1748,7 @@ function renderTrainResults(res){
   if (!RUN.trainType){
     const wrap = h('div',{class:'stack narrow', style:'margin:0 auto'}, h('div',{class:'eyebrow'},'Training beendet'), h('h1',null, RUN.title));
     let c=0,t=0; for (const k in res.sec){ c+=res.sec[k].c; t+=res.sec[k].t; }
-    if (t) wrap.append(h('div',{class:'panel'}, h('div',{style:'font-family:var(--f-display);font-size:40px;font-weight:700'}, `${c} / ${t}`), h('p',{class:'muted'}, 'Richtig gelöste Aufgaben verschwinden aus dem Fehlerheft. Noch offen: '+store.get('mistakes',[]).length+'.')));
+    if (t) wrap.append(h('div',{class:'panel'}, h('div',{style:'font-family:var(--f-display);font-size:40px;font-weight:700'}, `${c} / ${t}`), h('p',{class:'muted'}, /Fehler/.test(RUN.title) ? 'Richtig gelöste Aufgaben verschwinden aus dem Fehlerheft. Noch offen: '+store.get('mistakes',[]).length+'.' : 'Gezählt sind die Aufgaben, bei denen du „Antwort prüfen“ geklickt hast.')));
     RUN.secs.forEach((sec,si)=>sec.units.forEach((u,ui)=>{ if (!['email','disc','interview'].includes(u.type)) return; const r=RUN.resp[ukey(si,ui)]; if(!r) return;
       const has = u.type==='interview' ? (r.tx||[]).some(Boolean) : wordCount(r.text)>0; if (!has) return;
       const it=byId(u.type,u.id);
@@ -1576,26 +1756,34 @@ function renderTrainResults(res){
         u.type==='interview' ? h('div',{class:'stack-s'}, it.qs.map((q,i)=>h('div',{class:'small'}, h('b',null,q), h('div',null,(r.tx||[])[i]||'')))) : h('div',{class:'transcript', style:'white-space:pre-wrap'}, r.text),
         scoringBlock(u.type, u, r, ()=>{})));
     }));
-    wrap.append(h('div',{class:'row'}, h('button',{class:'btn primary', onclick:()=>goHome(true)},'Startseite')));
+    wrap.append(h('div',{class:'row'}, h('button',{class:'btn primary', onclick:()=>goHome(true)},'Hauptmenü')));
     APP.append(wrap); return;
   }
+  RENDERED_AT = Date.now();
   const R = Object.values(res.sec)[0]; const t = RUN.trainType;
   const wrap = h('div',{class:'stack narrow', style:'margin:0 auto'});
   wrap.append(h('div',{class:'eyebrow'},'Training beendet'), h('h1',null, TYPES[t].name));
-  if (R.t) wrap.append(h('div',{class:'panel'}, h('div',{style:'font-family:var(--f-display);font-size:40px;font-weight:700'}, `${R.c} / ${R.t}`), h('p',{class:'muted'}, Math.round(R.c/R.t*100)+' % richtig in den '+RUN.secs[0].units.filter((u,ui)=>(RUN.resp[ukey(0,ui)]||{}).revealed).length+' geprüften Aufgaben · entspricht grob Band '+pctBand(R.c/R.t).toFixed(1))));
+  if (R.t) wrap.append(h('div',{class:'panel'}, h('div',{style:'font-family:var(--f-display);font-size:40px;font-weight:700'}, `${R.c} / ${R.t}`), h('p',{class:'muted'}, Math.round(R.c/R.t*100)+' % richtig · '+plural(RUN.secs[0].units.filter((u,ui)=>(RUN.resp[ukey(0,ui)]||{}).revealed).length,'geprüfte Aufgabe','geprüfte Aufgaben')+' · entspricht grob Band '+de1(pctBand(R.c/R.t)))));
   if (t==='email'||t==='disc'){
     RUN.secs[0].units.forEach((u,ui)=>{ const r=RUN.resp[ukey(0,ui)]; if(!r||!wordCount(r.text)) return; wrap.append(h('div',{class:'panel stack-s'}, h('h3',null, 'Aufgabe '+(ui+1)), h('div',{class:'transcript', style:'white-space:pre-wrap'}, r.text), scoringBlock(t,u,r,()=>{}))); });
     if (!RUN.secs[0].units.some((u,ui)=>wordCount((RUN.resp[ukey(0,ui)]||{}).text))) wrap.append(h('p',{class:'muted'},'Keine Texte geschrieben.'));
   }
+  if (t==='interview'){
+    let any=false;
+    RUN.secs[0].units.forEach((u,ui)=>{ const r=RUN.resp[ukey(0,ui)]; if (!r || !(r.tx||[]).length) return; any=true; const it=byId('interview',u.id);
+      wrap.append(h('div',{class:'panel stack-s'}, h('h3',null, it.topic),
+        it.qs.map((q,i)=>i<r.tx.length ? h('div',{class:'small'}, h('b',null,q), h('div',null, r.tx[i]||h('span',{class:'muted'},'(keine Mitschrift)')), (r.fl||[])[i] ? h('div',{style:'margin-top:4px'}, fluencyLine(r.fl[i])) : null) : null),
+        scoringBlock('interview', u, r, ()=>{}))); });
+    if (!any) wrap.append(h('p',{class:'muted'},'Keine Antworten aufgenommen.'));
+  }
   if (t==='repeat'){ RUN.secs[0].units.forEach((u,ui)=>{ const r=RUN.resp[ukey(0,ui)]; if(r && r.sc && r.sc.length) wrap.append(h('div',{class:'panel stack-s'}, h('h3',null, byId('repeat',u.id).scene), repeatReview(byId('repeat',u.id), r))); }); }
-  wrap.append(h('div',{class:'row'}, h('button',{class:'btn primary', onclick:()=>startRun(buildTrain(t))},'Nochmal'), h('button',{class:'btn', onclick:()=>goHome(true)},'Startseite')));
+  wrap.append(h('div',{class:'row'}, h('button',{class:'btn primary', onclick:once(()=>startRun(buildTrain(t, RUN.secs[0].units.map(u=>u.id))))},'Nochmal'), h('button',{class:'btn', onclick:()=>goHome(true)},'Hauptmenü')));
   APP.append(wrap);
 }
-function saveHistory(res){
-  const hist = store.get('history', []);
-  const b = {}; for (const k in res.sec) b[k]=res.sec[k].band;
-  const entry = {id:RUN.id, date:RUN.finished||Date.now(), title:RUN.title, b, overall:res.overall};
-  const i = hist.findIndex(x=>x.id===RUN.id); if (i>=0) hist[i]=entry; else hist.push(entry);
+function saveHistory(res, run){
+  run = run || RUN; const hist = store.get('history', []);
+  const entry = {id:run.id, date:run.finished||Date.now(), title:run.title, b:bandsOf(res), overall:res.overall, prov:res.prov||undefined};
+  const i = hist.findIndex(x=>x.id===run.id); if (i>=0) hist[i]=entry; else hist.push(entry);
   store.set('history', hist.slice(-30));
 }
 
@@ -1633,10 +1821,11 @@ inferLegacyDone();
 
 /* ---------- stored attempts (to review old tasks) ---------- */
 function attemptKeyOf(runId, u){ return (runId+'_'+u.type+'_'+u.id).replace(/[^A-Za-z0-9_\-.~:@+]/g,'_'); }
-function attemptFromRun(u, r, sc){
+function attemptFromRun(u, r, sc, run){
+  run = run || RUN;
   const obj = OBJ_TYPES.includes(u.type); const s = sc || (obj ? objScore(u, r) : null);
-  return {key: attemptKeyOf(RUN.id, u), run: RUN.id, type:u.type, id:u.id, date:Date.now(), mode:RUN.mode, title:RUN.title,
-          resp: JSON.parse(JSON.stringify(r||{})), draft:false, c: s? s.c : null, n: s? s.t : null, score: r && r.score!=null ? r.score : null, ai: (r && r.ai) || null, focus: RUN.focus || null};
+  return {key: attemptKeyOf(run.id, u), run: run.id, type:u.type, id:u.id, date:Date.now(), mode:run.mode, title:run.title,
+          resp: JSON.parse(JSON.stringify(r||{})), draft:false, c: s? s.c : null, n: s? s.t : null, score: r && r.score!=null ? r.score : null, ai: (r && r.ai) || null, focus: run.focus || null};
 }
 function saveAttempt(rec){
   if (!rec) return; const a = store.get('attempts', []); const i = a.findIndex(x=>x.key===rec.key);
@@ -1683,6 +1872,12 @@ function renderAttempt(t, id, idx){
   VIEW='review'; renderBar(); APP.replaceChildren(); window.scrollTo(0,0);
   const list = attemptsFor(t,id); const it = byId(t,id); const a = list[idx||0];
   const wrap = h('div',{class:'stack'});
+  if (!it){   // a mock test item after the pass has ended
+    APP.append(h('div',{class:'stack'}, h('div',null, h('button',{class:'btn small ghost', onclick:()=>renderType(t)}, '← Zur Übersicht')), h('h2',null, TYPES[t].name),
+      a ? h('div',{class:'row'}, h('span',{class:'pill'}, new Date(a.date).toLocaleDateString('de-DE')), h('span',{class:'pill'}, a.n ? a.c+'/'+a.n+' richtig' : a.score!=null ? sc5(a.score) : 'nicht bewertet')) : null,
+      a && a.resp && a.resp.text ? h('div',{class:'transcript', style:'white-space:pre-wrap'}, a.resp.text) : null, a && a.ai ? aiView(a.ai) : null,
+      h('div',{class:'directions'}, 'Diese Aufgabe gehört zu einem Probetest, der gerade nicht in deinem Pass ist. Du siehst sie wieder, sobald ein Pass den Test öffnet.'))); return;
+  }
   wrap.append(h('div',{class:'row'}, h('button',{class:'btn small ghost', onclick:()=>renderType(t)}, '← Zur Übersicht'), isMock(t,id) ? h('span',{class:'small muted'},'Probetest-Aufgabe, nur ansehen') : h('button',{class:'btn small', onclick:()=>startRun(buildTrain(t,[id]))}, 'Nochmal üben')));
   wrap.append(h('div',null, h('div',{class:'eyebrow'}, TYPES[t].name), h('h2',null, itemLabel(t,it))));
   if (!a){
@@ -1700,13 +1895,13 @@ function renderAttempt(t, id, idx){
     }
     APP.append(wrap); return;
   }
-  if (list.length>1) wrap.append(h('div',{class:'row'}, h('span',{class:'small muted'},'Versuch:'), list.map((x,i)=>h('button',{class:'btn small'+(i===(idx||0)?' primary':''), onclick:()=>renderAttempt(t,id,i)}, new Date(x.date).toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit'})+' '+(x.n? x.c+'/'+x.n : x.score!=null? x.score+'/5' : '')))));
+  if (list.length>1) wrap.append(h('div',{class:'row'}, h('span',{class:'small muted'},'Versuch:'), list.map((x,i)=>h('button',{class:'btn small'+(i===(idx||0)?' primary':''), onclick:()=>renderAttempt(t,id,i)}, new Date(x.date).toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit'})+' '+(x.n? x.c+'/'+x.n : x.score!=null? num(x.score)+'/5' : '')))));
   const r = a.resp || {}; const u = {type:t, id};
   wrap.append(h('div',{class:'row'}, h('span',{class:'pill'}, a.mode==='exam'?'Probetest':'Training'), h('span',{class:'small muted'}, new Date(a.date).toLocaleString('de-DE',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})), a.n? h('span',{class:'pill '+(a.c/a.n>=.85?'good':a.c/a.n>=.6?'warn':'bad')}, a.c+'/'+a.n+' richtig') : null, a.draft? h('span',{class:'pill warn'}, 'nicht abgeschlossen, automatisch gespeichert') : null));
   if (t==='email' || t==='disc'){
     wrap.append(t==='email'
       ? h('div',{class:'docbox stack-s', style:'white-space:normal'}, h('div',{class:'dockind'},'Situation'), h('p',null,it.situation), h('ul',{style:'margin:0;padding-left:18px'}, it.bullets.map(b=>h('li',null,b))))
-      : h('div',{class:'docbox stack-s', style:'white-space:normal'}, h('div',{class:'dockind'}, it.course), h('p',null, h('b',null,it.prof.name+': '), it.prof.text)));
+      : h('div',{class:'docbox stack-s', style:'white-space:normal'}, h('div',{class:'dockind'}, it.course), h('p',null, h('b',null,it.prof.name+': '), it.prof.text), it.posts.map(q=>h('p',null, h('b',null,q.name+': '), q.text))));
     wrap.append(h('div',{class:'transcript', style:'white-space:pre-wrap'}, h('div',{class:'eyebrow', style:'margin-bottom:6px'},'Dein Text'), r.text||'(leer)', h('div',{class:'wc', style:'margin-top:6px'}, wordCount(r.text)+' Wörter')));
     wrap.append(scoringBlock(t, u, r, ()=>renderAttempt(t,id,idx), a.key));
   } else if (t==='interview'){
@@ -1727,6 +1922,12 @@ function sparkline(vals, modes){
     `<polyline points="${pts}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"/>`+
     vals.map((v,i)=>`<circle cx="${x(i)}" cy="${y(v)}" r="${modes[i]==='exam'?4:2.5}" fill="${modes[i]==='exam'?'var(--accent)':'var(--surface)'}" stroke="var(--accent)" stroke-width="1.5"/>`).join('')+'</svg>'});
 }
+/* the app layer replaces both: pass check, and training without AI */
+async function startWeakness(b){
+  b.disabled=true; const old=b.textContent; b.textContent='Erzeuge passende Aufgaben …';
+  try{ startRun(await targetedSession()); }catch(e){ b.disabled=false; b.textContent=old; toast('Erzeugen hat nicht geklappt, bitte nochmal versuchen.'); }
+}
+function weakGate(){ return true; }
 function progressPanel(){
   const fullLog = store.get('log', []);
   const log = fullLog.filter(x=>Object.keys(x.types||{}).some(k=>x.types[k].t));
@@ -1737,7 +1938,7 @@ function progressPanel(){
       CLAUDE_FOCUS.summary? h('p',{style:'white-space:pre-line'}, String(CLAUDE_FOCUS.summary)) : null,
       CLAUDE_FOCUS.focus? h('p',{class:'small muted'}, 'Fließt in „Gezielt trainieren“ ein: '+String(CLAUDE_FOCUS.focus)) : null));
   }
-  if (exams.length){ wrap.append(h('div',{class:'panel stack-s'}, h('b',null,'Probetest-Ergebnisse'), h('div',{class:'row'}, exams.slice(-8).map(x=>h('span',{class:'pill', title:x.title}, new Date(x.date).toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit'})+': Band '+x.overall.toFixed(1)))))); }
+  if (exams.length){ wrap.append(h('div',{class:'panel stack-s'}, h('b',null,'Probetest-Ergebnisse'), h('div',{class:'row'}, exams.filter(x=>['reading','listening','writing','speaking'].every(k=>(x.bands||x.b||{})[k]!=null)).slice(-8).map(x=>h('span',{class:'pill', title:x.title}, new Date(x.date).toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit'})+': Band '+de1(x.overall)))))); }
   if (!log.length){ wrap.append(h('div',{class:'panel'}, h('p',{class:'muted'},'Für Lesen, Hören und Build a Sentence sind in diesem Browser noch keine ausgewerteten Antworten gespeichert. Gezählt werden Aufgaben, bei denen du im Training „Antwort prüfen“ geklickt oder einen Probetestteil abgeschlossen hast. Ab jetzt wird jede Antwort gespeichert und zusätzlich gesichert, sodass dein Stand auch auf anderen Geräten wieder auftaucht.'))); }
   if (log.length){
   // overall trend
@@ -1758,12 +1959,12 @@ function progressPanel(){
   // weaknesses
   const weak = weaknesses().slice(0,5);
   const wp = h('div',{class:'panel stack-s'}, h('b',null,'Deine größten Schwächen'));
-  if (!weak.length) wp.append(h('p',{class:'small muted'},'Sobald je Fragetyp ein paar Antworten gesammelt sind, siehst du hier, wo du am meisten verlierst.'));
+  if (!weak.length && Object.values(store.get('skills', {})).some(v=>v.t>=4)) wp.append(h('p',{class:'small muted'},'Gerade keine: In allen Fragetypen mit genug Antworten liegst du bei mindestens 85 %.'));
+  else if (!weak.length) wp.append(h('p',{class:'small muted'},'Sobald je Fragetyp ein paar Antworten gesammelt sind, siehst du hier, wo du am meisten verlierst.'));
   weak.forEach(w=>wp.append(h('div',{class:'row'}, h('span',{class:'pill '+(w.acc>=.85?'good':w.acc>=.7?'warn':'bad'), style:'min-width:52px;text-align:center'}, Math.round(w.acc*100)+' %'), h('span',null, SKILL_DE[w.skill]||w.skill), h('span',{class:'small muted'}, '· '+w.n+' Antworten'))));
-  if (weak.length && SAMPLE && !AI_OFF){
-    const b = h('button',{class:'btn primary', onclick:async()=>{ b.disabled=true; b.textContent='Erzeuge passende Aufgaben …';
-      try{ startRun(await targetedSession()); }catch(e){ b.disabled=false; b.textContent='Schwächen gezielt trainieren'; toast(e && e.code==='rate_limited' ? 'Gerade zu viele Anfragen, bitte gleich nochmal.' : 'Erzeugen hat nicht geklappt, bitte nochmal versuchen.'); } }}, 'Schwächen gezielt trainieren');
-    wp.append(h('div',{style:'margin-top:6px'}, b), h('p',{class:'small muted'},'Die KI schreibt neue Aufgaben genau für deine drei schwächsten Fragetypen und nutzt deine letzten Fehler als Vorlage.'));
+  if (weak.length){
+    const b = h('button',{class:'btn primary', onclick:()=>startWeakness(b)}, 'Schwächen gezielt trainieren');
+    wp.append(h('div',{style:'margin-top:6px'}, b), h('p',{class:'small muted'}, SAMPLE && !AI_OFF ? 'Die KI schreibt neue Aufgaben genau für deine schwächsten Fragetypen und nutzt deine letzten Fehler als Vorlage.' : 'Der Trainer stellt Aufgaben genau für deine schwächsten Fragetypen zusammen.'));
   }
   wrap.append(wp);
   return wrap;
@@ -1779,7 +1980,7 @@ function patternsPanel(){
       last && (last.quote||last.fix) ? h('div',{class:'small'}, last.quote? h('span',{style:'text-decoration:line-through;color:var(--bad)'}, last.quote):null, last.fix? [' → ', h('span',{style:'color:var(--good)'}, last.fix)]:null) : null));
   });
   if (pr.list.length && SAMPLE && !AI_OFF){
-    const b2 = h('button',{class:'btn primary', onclick:async()=>{ b2.disabled=true; b2.textContent='Erzeuge passende Schreibaufgaben …';
+    const b2 = h('button',{class:'btn primary', onclick:async()=>{ if (!weakGate()) return; b2.disabled=true; b2.textContent='Erzeuge passende Schreibaufgaben …';
       try{ startRun(await targetedWritingSession()); }catch(e){ b2.disabled=false; b2.textContent='Diese Muster gezielt trainieren'; toast('Erzeugen hat nicht geklappt, bitte nochmal versuchen.'); } }}, 'Diese Muster gezielt trainieren');
     pp.append(h('div',{style:'margin-top:6px'}, b2), h('p',{class:'small muted'},'Du bekommst eine neue E-Mail- und eine Diskussionsaufgabe, die genau diese Fehler provozieren. Die Seite zeigt dir vorher deine typischen Fehler, und die KI-Bewertung sagt dir danach, ob sie noch vorkommen.'));
   }
@@ -1805,7 +2006,8 @@ function rndVoice(){ return VOICES[Math.floor(Math.random()*4)]; }
 function validMCQ(q){ return q && typeof q.q==='string' && Array.isArray(q.o) && q.o.length===4 && q.o.every(x=>typeof x==='string') && Number.isInteger(q.a) && q.a>=0 && q.a<4; }
 function normGen(type, x, id){
   const str = v => typeof v==='string' && v.trim().length>0;
-  const qs = v => Array.isArray(v) && v.length>=1 && v.every(validMCQ) ? v.map(q=>({q:q.q, o:q.o.slice(), a:q.a, ex:String(q.ex||'')})) : null;
+  /* one broken question does not spoil the item, as long as at least two (or all) are fine */
+  const qs = v => Array.isArray(v) && v.filter(validMCQ).length>=Math.min(2, v.length||1) ? v.filter(validMCQ).map(q=>({q:q.q, o:q.o.slice(), a:q.a, ex:String(q.ex||'')})) : null;
   let it=null;
   if (type==='cw' && str(x.text) && /[.!?]\s/.test(x.text)) it={id, title:String(x.title||'Academic Paragraph'), text:x.text.replace(/\s+/g,' ').trim()};
   if (type==='daily' && str(x.text) && qs(x.qs)) it={id, kind:String(x.kind||'Text'), title:String(x.title||''), text:x.text, qs:qs(x.qs)};
@@ -1819,6 +2021,8 @@ function normGen(type, x, id){
   if (type==='disc' && x.prof && str(x.prof.text) && Array.isArray(x.posts) && x.posts.length>=2) it={id, course:String(x.course||'Seminar'), prof:{name:String(x.prof.name||'Professor'), text:x.prof.text}, posts:x.posts.slice(0,2).map(q=>({name:String(q.name||'Student'), text:String(q.text||'')}))};
   if (!it) return null;
   if (it.qs) it.qs.forEach(q=>__shuf(q, Math.floor(Math.random()*4)));
+  if (type==='cw' && cwBuild(it).n<5) return null;
+  if (type==='lconv' && it.lines.length<3) return null;
   if (type==='lcr') __shuf(it, Math.floor(Math.random()*4));
   it.gen = true;
   return it;
@@ -1827,13 +2031,23 @@ function loadGenerated(){
   const g = store.get('gen', {});
   for (const t in g){ if (!POOL[t]) continue; for (const it of g[t]) if (!byId(t,it.id)) POOL[t].push(it); }
 }
+/* the model may answer with an array, {"items": [...]} or, when asked for one task, with the bare object */
+function genList(type, arr){
+  const objs = v => Array.isArray(v) ? v.flat().filter(x=>x && typeof x==='object') : [];
+  if (Array.isArray(arr)) return objs(arr);
+  if (!arr || typeof arr!=='object') return [];
+  if (Array.isArray(arr.items)) return objs(arr.items);
+  let one = null; try{ one = normGen(type, arr, 'test'); }catch(e){} delete CWC.test;
+  if (one) return [arr];
+  return objs(Object.values(arr).find(v=>Array.isArray(v) && v.length && typeof v[0]==='object')) ;
+}
 async function generate(type, extra, count){
   const spec = GEN[type];
-  const avoid = POOL[type].slice(-12).map(x=>x.title||x.s||x.ctx||'').filter(Boolean).join(' | ').slice(0,800);
+  const avoid = POOL[type].slice(-12).map(x=>String(x.title||x.setting||x.s||x.ctx||x.situation||x.course||x.topic||'').slice(0,64)).filter(Boolean).join(' | ').slice(0,800);
   const arr = await SAMPLE.json(GEN_COMMON+'\n\n'+(count? spec.prompt.replace(/Create \d+/, 'Create '+count) : spec.prompt)+(extra||'')+(avoid? '\n\nAvoid repeating these existing topics: '+avoid : ''), {modelTier:'default'});
-  const list = Array.isArray(arr) ? arr : (arr && Array.isArray(arr.items) ? arr.items : []);
+  const list = genList(type, arr);
   const ids=[]; const g = store.get('gen', {}); g[type] ||= [];
-  list.forEach((x,i)=>{ const it = normGen(type, x||{}, 'g'+type+Date.now().toString(36)+i); if (it){ POOL[type].push(it); g[type].push(it); ids.push(it.id); } });
+  list.forEach((x,i)=>{ let it = null; try{ it = normGen(type, x, 'g'+type+Date.now().toString(36)+i); }catch(e){} if (it){ POOL[type].push(it); g[type].push(it); ids.push(it.id); } });
   if (!ids.length) throw {code:'invalid_json'};
   g[type] = g[type].slice(-120); store.set('gen', g);
   if (DB) for (const id of ids){ const it=byId(type,id); DB.doc('genitems/'+id).set({type, item:it}).catch(()=>{}); }

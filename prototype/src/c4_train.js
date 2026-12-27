@@ -25,7 +25,7 @@ POOL.daily.push(
  {id:"dl11", kind:"Text message chain", title:"Group chat: Marketing project",
   text:"Lena (14:02): Slides are due tomorrow 9am, not Friday!! Prof moved it in the last lecture.\nOmar (14:05): Seriously? I haven't even started my part 😬\nLena (14:06): Just send me your three charts by 10 tonight and I'll format everything.\nOmar (14:07): Can do 11? I'm at work till 9.\nLena (14:08): Fine, but no later, I need to sleep at some point lol",
   qs:[
-   {q:"Why is Omar surprised?", o:["Lena has already finished the slides","The deadline is earlier than he thought","The professor cancelled the project","He was not assigned any charts"], a:1, ex:"Abgabe ist morgen statt Freitag, also früher als gedacht."},
+   {q:"Why is Omar surprised?", o:["Lena has already finished the slides","The deadline is earlier than he thought","The professor canceled the project","He was not assigned any charts"], a:1, ex:"Abgabe ist morgen statt Freitag, also früher als gedacht."},
    {q:"What does Lena agree to?", o:["Receiving Omar's charts at 11 p.m.","Doing Omar's charts for him","Asking the professor for more time","Presenting the slides alone"], a:0, ex:"„Fine, but no later“ = sie akzeptiert 23 Uhr."},
    {q:"What can be inferred about Lena?", o:["She missed the last lecture","She is responsible for combining the group's work","She works the same shift as Omar","She thinks the project is unimportant"], a:1, ex:"Sie formatiert alles, also fügt sie die Teile zusammen."}
   ]},
@@ -74,7 +74,7 @@ POOL.lconv.push(
  {id:"cv11", setting:"Student and financial aid officer",
   lines:[["M","glassy","Hi, I got an email saying my scholarship payment is on hold."],["W","airy","Let me check. It looks like we're still missing your enrollment verification for this semester."],["M","glassy","But I registered for all my classes weeks ago."],["W","airy","Registration isn't the same as verification. You need to confirm your attendance in the student portal after the second week. Once you do that, the payment should be released within three business days."],["M","glassy","Okay, and rent is due on the first. Is there any way to speed it up?"],["W","airy","Not the processing itself, but you could apply for a short-term emergency loan at the desk next door."]],
   qs:[
-   {q:"Why has the man's payment been delayed?", o:["He did not register for enough classes","He has not confirmed his attendance online","His scholarship was cancelled","The office lost his application"], a:1, ex:"Die Anwesenheitsbestätigung im Portal fehlt."},
+   {q:"Why has the man's payment been delayed?", o:["He did not register for enough classes","He has not confirmed his attendance online","His scholarship was canceled","The office lost his application"], a:1, ex:"Die Anwesenheitsbestätigung im Portal fehlt."},
    {q:"What does the woman suggest the man do about his rent?", o:["Ask his landlord for an extension","Apply for a temporary loan","Wait three business days","Register for fewer classes"], a:1, ex:"„short-term emergency loan“."}
   ]},
  {id:"cv12", setting:"Two students discussing a lab report",
@@ -100,13 +100,13 @@ POOL.lann.push(
  {id:"an7", v:"glassy", setting:"Announcement in a residence hall",
   s:"Good evening, residents. The fire alarm system will be tested tomorrow between ten and noon. You do not need to leave the building during the test, but the alarm will sound several times. Please note that the elevators will be out of service during this period, so residents with mobility needs should contact the front desk tonight to arrange assistance.",
   qs:[
-   {q:"What are residents told about the alarm test?", o:["They must leave the building","They will hear the alarm repeatedly","It will take place at night","It has been cancelled"], a:1, ex:"„the alarm will sound several times“."},
+   {q:"What are residents told about the alarm test?", o:["They must leave the building","They will hear the alarm repeatedly","It will take place at night","It has been canceled"], a:1, ex:"„the alarm will sound several times“."},
    {q:"Why should some residents contact the front desk?", o:["To report a broken alarm","Because the elevators will not work","To reserve a room for the test","To receive a new key card"], a:1, ex:"Aufzüge außer Betrieb, also Hilfe organisieren."}
   ]},
  {id:"an8", v:"rounded", setting:"Professor at the end of class",
   s:"One last thing before you go. The guest speaker I mentioned, Dr. Patel from the city planning office, has confirmed for next Tuesday. Because she'll talk for the full session, the quiz originally scheduled for Tuesday will be moved online. It'll open Monday morning and close Wednesday at midnight, and you can take it any time in that window.",
   qs:[
-   {q:"What will happen to the quiz?", o:["It will be cancelled","It will be taken online instead of in class","It will be moved to Wednesday's class","It will be shorter than planned"], a:1, ex:"„will be moved online“."},
+   {q:"What will happen to the quiz?", o:["It will be canceled","It will be taken online instead of in class","It will be moved to Wednesday's class","It will be shorter than planned"], a:1, ex:"„will be moved online“."},
    {q:"What is implied about Dr. Patel's talk?", o:["It will take up the entire class period","It will be recorded for students","It will be held in the city planning office","It is optional"], a:0, ex:"„talk for the full session“."}
   ]}
 );

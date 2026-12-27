@@ -54,7 +54,7 @@ export function verifyMail(link: string) {
     subject: 'Bitte bestätige deine E-Mail-Adresse',
     ...layout(
       'Fast geschafft',
-      'Bestätige deine E-Mail-Adresse, dann ist dein Prepvio-Konto bereit. Der Link gilt 24 Stunden.',
+      'Öffne den Link und bestätige dort deine E-Mail-Adresse, dann ist dein Prepvio-Konto bereit. Der Link gilt 24 Stunden.',
       'E-Mail bestätigen',
       link,
       'Du hast dich nicht bei Prepvio registriert? Dann ignoriere diese Mail einfach.',
@@ -67,7 +67,7 @@ export function resetMail(link: string) {
     subject: 'Neues Passwort für Prepvio',
     ...layout(
       'Passwort zurücksetzen',
-      'Über den Button legst du ein neues Passwort fest. Der Link gilt 1 Stunde und funktioniert nur einmal.',
+      'Hier legst du ein neues Passwort fest. Der Link gilt 1 Stunde und funktioniert nur einmal.',
       'Neues Passwort festlegen',
       link,
       'Du hast das nicht angefordert? Dann ignoriere diese Mail, dein Passwort bleibt unverändert.',

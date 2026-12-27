@@ -49,6 +49,16 @@ function pickAlternative(r: any): string {
   return best;
 }
 
+/** Errors after which trying again makes no sense, with the reason the engine understands. */
+const FATAL: Record<string, string> = {
+  'not-allowed': 'not_granted',
+  'service-not-allowed': 'unsupported',
+  'audio-capture': 'no_microphone',
+  network: 'network',
+  'language-not-supported': 'unsupported',
+};
+const MAX_QUICK_ENDS = 4; // sessions in a row that end at once: give up instead of restarting forever
+
 class BrowserDictation {
   private rec: SpeechRecognitionLike | null = null;
   private running = false;
@@ -69,7 +79,15 @@ class BrowserDictation {
     this.wanted = true;
     return new Promise((resolve, reject) => {
       let settled = false;
+      let quickEnds = 0;
+      let heard = false;
+      const fail = (reason: string) => {
+        this.wanted = false;
+        if (!settled) { settled = true; reject({ code: reason }); }
+        else this.stateCb?.({ state: 'idle', reason });
+      };
       const open = () => {
+        const openedAt = Date.now();
         const rec = new Ctor();
         this.rec = rec;
         rec.lang = 'en-US';
@@ -82,6 +100,7 @@ class BrowserDictation {
           if (!settled) { settled = true; resolve(); }
         };
         rec.onresult = (e: any) => {
+          heard = true;
           let interim = '';
           for (let i = e.resultIndex; i < e.results.length; i++) {
             const r = e.results[i];
@@ -94,27 +113,26 @@ class BrowserDictation {
         };
         rec.onerror = (e: any) => {
           const err = String(e?.error || '');
-          if (err === 'not-allowed' || err === 'service-not-allowed') {
-            this.wanted = false;
-            this.stateCb?.({ state: 'idle', reason: 'not_granted' });
-            if (!settled) { settled = true; reject({ code: 'not_granted' }); }
-          } else if (err === 'audio-capture') {
-            this.wanted = false;
-            if (!settled) { settled = true; reject({ code: 'no_microphone' }); }
-          }
+          if (FATAL[err]) fail(FATAL[err]);
           // 'no-speech' and 'aborted' are handled by onend (restart while wanted)
         };
         rec.onend = () => {
           this.running = false;
           // Browsers end recognition after silence; keep listening until stop() is called.
           if (this.wanted && this.rec === rec) {
-            try { open(); } catch { this.wanted = false; this.stateCb?.({ state: 'idle', reason: 'error' }); }
+            quickEnds = Date.now() - openedAt < 1000 && !heard ? quickEnds + 1 : 0;
+            heard = false;
+            if (quickEnds >= MAX_QUICK_ENDS) { fail('error'); return; }
+            setTimeout(() => {
+              if (!this.wanted || this.rec !== rec) return;
+              try { open(); } catch { fail('error'); }
+            }, quickEnds ? 250 : 0);
             return;
           }
           this.stateCb?.({ state: 'idle', reason: 'stopped' });
         };
-        try { rec.start(); } catch (err) {
-          if (!settled) { settled = true; reject({ code: 'upstream_error' }); }
+        try { rec.start(); } catch {
+          fail('error');
         }
       };
       open();
@@ -151,6 +169,7 @@ const AI_MESSAGES: Record<string, string> = {
   needs_pass: 'KI-Feedback gehört zum Pass. Mit einem Pass bekommst du Bewertungen und neue Aufgaben.',
   needs_plus: 'Gezieltes Schwächen-Training gehört zum Plus-Pass.',
   quota_exhausted: 'Dein KI-Kontingent für diesen Pass ist aufgebraucht. In den Probetests bekommst du weiter Feedback.',
+  mock_quota_exhausted: 'Das KI-Kontingent für deine Probetests ist für diese 30 Tage aufgebraucht.',
   mock_locked: 'Dieser Probetest ist in deinem Pass nicht enthalten.',
   rate_limited: 'Gerade zu viele Anfragen. Versuch es in ein paar Minuten nochmal.',
   not_configured: 'Die KI-Bewertung ist noch nicht eingeschaltet.',
@@ -160,6 +179,7 @@ const AI_MESSAGES: Record<string, string> = {
 function sampleAdapter(endpoint: string) {
   return {
     async json(payload: unknown): Promise<unknown> {
+      (window as unknown as { __PREPVIO_AI_MSG?: string | null }).__PREPVIO_AI_MSG = null; // no leftover from an earlier call
       const r = await fetch(endpoint, {
         method: 'POST',
         credentials: 'same-origin',
